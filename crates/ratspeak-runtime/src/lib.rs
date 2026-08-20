@@ -7,6 +7,7 @@
 #![warn(clippy::await_holding_lock)]
 
 pub mod activity;
+pub mod announce;
 pub mod announce_handlers;
 pub mod blackhole;
 pub mod channel_hub;
@@ -17,6 +18,7 @@ pub mod helpers;
 pub mod identity_prune;
 pub mod image_attachment;
 pub mod lxmf;
+pub mod lxmf_persistence;
 pub mod messaging;
 pub mod mobile_platform;
 pub mod propagation;
@@ -52,6 +54,7 @@ use serde_json::{Value, json};
 
 use activity::ActivityRecorderError;
 use activity::producer::{self, ProducerEvent};
+use announce::{AnnounceAdmission, AnnounceIntent, AnnounceLeadership, AnnounceOrigin};
 #[cfg(all(feature = "ble", target_os = "android"))]
 use mobile_platform::{NativeBleRnodeDisconnect, NativeBleRnodeRequest};
 use state::{ActivityRequestFence, AppState};
@@ -67,6 +70,13 @@ const CHANNEL_BUFFER_SIZE: usize = 64;
 const ANNOUNCE_HISTORY_CAP: usize = 5_000;
 const AUTO_INBOX_READY_RETRY_SECS: f64 = 30.0;
 const OPPORTUNISTIC_ANNOUNCE_COOLDOWN: Duration = Duration::from_secs(60);
+// Presence construction no longer runs on the requesting IPC future. A queued
+// lifecycle may wait cooperatively for a busy LXMF tick, but it never holds the
+// manager lock while waiting and still has one bounded terminal deadline.
+const ANNOUNCE_LXMF_BUILD_RETRY_WINDOW: Duration = Duration::from_secs(30);
+const ANNOUNCE_LXMF_BUILD_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+const ANNOUNCE_QUEUE_ADMISSION_WAIT: Duration = Duration::from_secs(1);
+const ANNOUNCE_INTERFACE_DISPATCH_WAIT: Duration = Duration::from_secs(5);
 
 #[cfg(all(feature = "ble", target_os = "android"))]
 fn interface_mode_name(mode: rns_interface::traits::InterfaceMode) -> &'static str {
@@ -950,7 +960,7 @@ pub async fn shutdown_rns_lxmf(state: &Arc<AppState>) -> Result<(), ActivityReco
     #[cfg(feature = "lxst-voice")]
     voice_memo::cancel_recording(state).await.ok();
     #[cfg(feature = "lxst-voice")]
-    voice::shutdown_voice_service(state).await;
+    voice::shutdown_voice_service_for_runtime_teardown(state).await;
     if let Some(channels) = state.take_channels() {
         channels.shutdown().await;
     }
@@ -987,11 +997,12 @@ pub async fn shutdown_rns_lxmf(state: &Arc<AppState>) -> Result<(), ActivityReco
         teardown_rns_runtime_interfaces(&mgr.handle).await;
         mgr.shutdown().await;
     }
-    // Persist ratchet + peer-key state before dropping the manager.
-    if let Ok(lxmf) = state.lxmf.lock() {
-        if let Some(ref mgr) = *lxmf {
-            mgr.save_crypto_state();
-        }
+    // Drain serialized delta writes and persist one final immutable
+    // identity/router snapshot before dropping the manager. Received ratchets
+    // and the delivery ring are already durable at their mutation seams.
+    if let Err(error) = crate::lxmf_persistence::persist_current_checkpoint(state, "shutdown").await
+    {
+        tracing::warn!(%error, "shutdown LXMF checkpoint failed");
     }
     if let Ok(mut lxmf) = state.lxmf.lock() {
         *lxmf = None;
@@ -2198,6 +2209,9 @@ pub async fn init_rns_lxmf(state: Arc<AppState>, data_dir: std::path::PathBuf) {
             let rnode_activity_origin = state.set_rns(rns_mgr);
             if let Some(origin) = rnode_activity_origin {
                 for runtime in startup_rnode_activity {
+                    if !state.cover_rnode_activity_interface(runtime.interface_id, origin) {
+                        continue;
+                    }
                     rnode_activity::spawn_startup_rnode_activity_monitor(
                         state.clone(),
                         runtime.observer,
@@ -2327,6 +2341,7 @@ pub async fn init_rns_lxmf(state: Arc<AppState>, data_dir: std::path::PathBuf) {
                                 Vec::new(),
                                 Vec::new(),
                                 Vec::new(),
+                                Vec::new(),
                             )
                         };
                         let lock_wait_started = std::time::Instant::now();
@@ -2358,10 +2373,7 @@ pub async fn init_rns_lxmf(state: Arc<AppState>, data_dir: std::path::PathBuf) {
                         let downloaded = mgr.take_downloaded_propagation_messages();
                         let (completed_deposits, failed_deposits, completed_syncs, failed_syncs) =
                             mgr.take_propagation_health();
-                        // Persist crypto state every ~5 min (600 × 500ms).
-                        if should_save_crypto_state {
-                            mgr.save_crypto_state();
-                        }
+                        let expired_received_ratchets = mgr.take_expired_received_ratchets();
                         (
                             results,
                             delivery_progress,
@@ -2371,6 +2383,7 @@ pub async fn init_rns_lxmf(state: Arc<AppState>, data_dir: std::path::PathBuf) {
                             failed_deposits,
                             completed_syncs,
                             failed_syncs,
+                            expired_received_ratchets,
                         )
                     })
                     .await;
@@ -2383,6 +2396,7 @@ pub async fn init_rns_lxmf(state: Arc<AppState>, data_dir: std::path::PathBuf) {
                         failed_propagation_deposits,
                         completed_propagation_syncs,
                         failed_propagation_syncs,
+                        expired_received_ratchets,
                     ) = match tick_result {
                         Ok(result) => result,
                         Err(_) => {
@@ -2399,9 +2413,44 @@ pub async fn init_rns_lxmf(state: Arc<AppState>, data_dir: std::path::PathBuf) {
                                 Vec::new(),
                                 Vec::new(),
                                 Vec::new(),
+                                Vec::new(),
                             )
                         }
                     };
+                    if !expired_received_ratchets.is_empty() {
+                        let cleanup_state = tick_state.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) =
+                                crate::lxmf_persistence::delete_expired_received_ratchets(
+                                    &cleanup_state,
+                                    &expired_received_ratchets,
+                                )
+                                .await
+                            {
+                                tracing::warn!(%error, "received-ratchet cleanup failed");
+                            }
+                        });
+                    }
+                    // Capture and persist the current identity/router checkpoint
+                    // outside the protocol-manager lock. Changed received
+                    // ratchets are already write-through deltas, so the
+                    // periodic pass never replays thousands of unchanged files.
+                    if should_save_crypto_state {
+                        let checkpoint_state = tick_state.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) = crate::lxmf_persistence::persist_current_checkpoint(
+                                &checkpoint_state,
+                                "periodic",
+                            )
+                            .await
+                            {
+                                tracing::warn!(
+                                    %error,
+                                    "periodic LXMF checkpoint failed"
+                                );
+                            }
+                        });
+                    }
                     // Hosted propagation node maintenance on the crypto-save
                     // cadence (~5 min): age-cull, weight cap, orphan cleanup.
                     // Previously never ran — the store only hard-rejected at
@@ -2751,8 +2800,9 @@ pub async fn init_rns_lxmf(state: Arc<AppState>, data_dir: std::path::PathBuf) {
                                 if periodic_shutdown.is_triggered() {
                                     break;
                                 }
-                                send_announce_from_origin(
+                                send_typed_announce_from_origin(
                                     &periodic_state,
+                                    AnnounceOrigin::Periodic,
                                     activity_origin,
                                 )
                                 .await;
@@ -3008,38 +3058,65 @@ pub fn any_interface_online_cached(state: &AppState) -> Option<bool> {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AnnounceSendDisposition {
+    Queued,
+    AlreadyQueued,
+    #[default]
+    Deferred,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AnnounceSendReport {
     pub packets: usize,
     pub queued: usize,
     pub failed: usize,
+    pub disposition: AnnounceSendDisposition,
+    pub correlation_id: u64,
+    lxmf_delivery_queued: bool,
+    propagation_queued: bool,
+    lxst_queued: bool,
 }
 
-pub async fn send_announce_from_state(state: &AppState) -> AnnounceSendReport {
-    let activity_origin = state.activity_request_fence();
-    send_announce_from_state_inner(state, true, activity_origin).await
+struct AnnounceBurstExecution {
+    report: AnnounceSendReport,
+    activity_recorded: bool,
 }
 
-pub async fn send_manual_announce_from_state(state: &AppState) -> AnnounceSendReport {
+pub async fn send_announce_from_state(state: &Arc<AppState>) -> AnnounceSendReport {
     let activity_origin = state.activity_request_fence();
-    send_announce_from_state_inner(state, false, activity_origin).await
+    submit_announce_intent(state, AnnounceOrigin::Periodic, true, activity_origin).await
+}
+
+pub async fn send_manual_announce_from_state(state: &Arc<AppState>) -> AnnounceSendReport {
+    let activity_origin = state.activity_request_fence();
+    submit_announce_intent(state, AnnounceOrigin::Manual, false, activity_origin).await
 }
 
 pub async fn send_manual_announce_from_origin(
-    state: &AppState,
+    state: &Arc<AppState>,
     activity_origin: ActivityRequestFence,
 ) -> AnnounceSendReport {
-    send_announce_from_state_inner(state, false, activity_origin).await
+    submit_announce_intent(state, AnnounceOrigin::Manual, false, activity_origin).await
 }
 
 pub async fn send_announce_from_origin(
-    state: &AppState,
+    state: &Arc<AppState>,
     activity_origin: ActivityRequestFence,
 ) -> AnnounceSendReport {
-    send_announce_from_state_inner(state, true, activity_origin).await
+    submit_announce_intent(state, AnnounceOrigin::Periodic, true, activity_origin).await
+}
+
+pub async fn send_typed_announce_from_origin(
+    state: &Arc<AppState>,
+    origin: AnnounceOrigin,
+    activity_origin: ActivityRequestFence,
+) -> AnnounceSendReport {
+    submit_announce_intent(state, origin, true, activity_origin).await
 }
 
 pub async fn maybe_opportunistic_announce_before_user_send(
-    state: &AppState,
+    state: &Arc<AppState>,
     dest_hash: &str,
 ) -> AnnounceSendReport {
     let activity_origin = state.activity_request_fence();
@@ -3048,7 +3125,7 @@ pub async fn maybe_opportunistic_announce_before_user_send(
 }
 
 pub async fn maybe_opportunistic_announce_before_user_send_from_origin(
-    state: &AppState,
+    state: &Arc<AppState>,
     dest_hash: &str,
     activity_origin: ActivityRequestFence,
 ) -> AnnounceSendReport {
@@ -3076,16 +3153,6 @@ pub async fn maybe_opportunistic_announce_before_user_send_from_origin(
     if !rns_ready {
         return report;
     }
-    let lxmf_ready = state
-        .lxmf
-        .lock()
-        .ok()
-        .and_then(|lxmf| lxmf.as_ref().map(|_| ()))
-        .is_some();
-    if !lxmf_ready {
-        return report;
-    }
-
     let hash_for_db = dest_hash.to_string();
     let first_seen = db::spawn_db(state.db.clone(), move |p| {
         db::get_identity_activity_first_seen(&p, &hash_for_db)
@@ -3106,7 +3173,9 @@ pub async fn maybe_opportunistic_announce_before_user_send_from_origin(
     if !claim_opportunistic_announce(state, dest_hash) {
         return report;
     }
-    let announce_report = send_announce_from_origin(state, activity_origin).await;
+    let announce_report =
+        send_typed_announce_from_origin(state, AnnounceOrigin::Opportunistic, activity_origin)
+            .await;
     release_opportunistic_announce(state, dest_hash);
     announce_report
 }
@@ -3173,23 +3242,17 @@ fn schedule_startup_auto_announce(state: Arc<AppState>) {
             }
 
             if matches!(any_interface_online_cached(&state), Some(true)) {
-                let report = send_announce_from_origin(&state, activity_origin).await;
-                if report.queued > 0 {
-                    record_activity_if_current(&state, activity_origin, || {
-                        Ok(producer::rns_announce_activity(
-                            producer::RnsAnnounceActivity {
-                                transition: producer::RnsAnnounceTransition::Sent {
-                                    method: producer::AnnounceMethod::Startup,
-                                },
-                                interface: None,
-                            },
-                        ))
-                    });
+                let report = send_typed_announce_from_origin(
+                    &state,
+                    AnnounceOrigin::Startup,
+                    activity_origin,
+                )
+                .await;
+                if !matches!(report.disposition, AnnounceSendDisposition::Failed) {
                     tracing::info!(
-                        packets = report.packets,
-                        queued = report.queued,
-                        failed = report.failed,
-                        "startup auto-announce queued"
+                        correlation_id = report.correlation_id,
+                        disposition = ?report.disposition,
+                        "startup auto-announce admitted"
                     );
                 }
                 return;
@@ -3205,162 +3268,633 @@ fn schedule_startup_auto_announce(state: Arc<AppState>) {
     });
 }
 
-async fn send_announce_from_state_inner(
-    state: &AppState,
+async fn submit_announce_intent(
+    state: &Arc<AppState>,
+    origin: AnnounceOrigin,
     require_cached_online: bool,
     activity_origin: ActivityRequestFence,
 ) -> AnnounceSendReport {
-    let mut report = AnnounceSendReport::default();
-    if require_cached_online && matches!(any_interface_online_cached(state), Some(false)) {
-        tracing::warn!("announce skipped: no interfaces online");
-        return report;
+    let intent = AnnounceIntent {
+        origin,
+        revisions: state.announce_semantic_revision(),
+    };
+    let admission = match state.announce_coordinator.lock() {
+        Ok(mut coordinator) => coordinator.admit(intent, Instant::now()),
+        Err(_) => {
+            return AnnounceSendReport {
+                failed: 1,
+                disposition: AnnounceSendDisposition::Failed,
+                ..AnnounceSendReport::default()
+            };
+        }
+    };
+
+    let correlation_id = match admission {
+        AnnounceAdmission::AlreadyQueued { correlation_id } => {
+            tracing::info!(
+                correlation_id,
+                origin = origin.as_str(),
+                "presence announce request already covered"
+            );
+            return AnnounceSendReport {
+                disposition: AnnounceSendDisposition::AlreadyQueued,
+                correlation_id,
+                ..AnnounceSendReport::default()
+            };
+        }
+        AnnounceAdmission::Deferred { correlation_id } => {
+            tracing::info!(
+                correlation_id,
+                origin = origin.as_str(),
+                "presence announce request deferred to semantic follow-up"
+            );
+            return AnnounceSendReport {
+                disposition: AnnounceSendDisposition::Deferred,
+                correlation_id,
+                ..AnnounceSendReport::default()
+            };
+        }
+        AnnounceAdmission::Lead { correlation_id } => correlation_id,
+    };
+
+    // Admission is the synchronous boundary. Packet construction, transport
+    // queueing, semantic follow-ups and Activity all belong to this one
+    // background lifecycle owner; an IPC caller must never wait for LXMF.
+    let lifecycle_state = Arc::clone(state);
+    tokio::spawn(async move {
+        run_announce_lifecycle(
+            lifecycle_state,
+            correlation_id,
+            require_cached_online,
+            activity_origin,
+        )
+        .await;
+    });
+
+    AnnounceSendReport {
+        disposition: AnnounceSendDisposition::Queued,
+        correlation_id,
+        ..AnnounceSendReport::default()
     }
-    let (packets, transport_tx) = {
-        let mut packets: Vec<([u8; 16], Vec<u8>, bool)> = Vec::new();
-        let lock_wait_started = std::time::Instant::now();
-        if let Ok(mut lxmf) = state.lxmf.lock() {
-            if let Some(mgr) = lxmf.as_mut() {
-                let waited = lock_wait_started.elapsed();
-                if waited > Duration::from_secs(1) {
+}
+
+async fn run_announce_lifecycle(
+    state: Arc<AppState>,
+    correlation_id: u64,
+    require_cached_online: bool,
+    activity_origin: ActivityRequestFence,
+) {
+    let mut current_correlation_id = correlation_id;
+    let mut current_activity_origin = activity_origin;
+    loop {
+        let leadership = state
+            .announce_coordinator
+            .lock()
+            .ok()
+            .and_then(|coordinator| coordinator.leadership(current_correlation_id));
+        let Some(leadership) = leadership else {
+            tracing::warn!(
+                correlation_id = current_correlation_id,
+                "presence announce lifecycle lost coordinator leadership"
+            );
+            return;
+        };
+
+        let execution = if state.is_current_activity_origin_fence(current_activity_origin)
+            && leadership.revisions.identity == state.current_identity_session_generation()
+        {
+            execute_announce_burst(
+                &state,
+                require_cached_online,
+                current_activity_origin,
+                &leadership,
+            )
+            .await
+        } else {
+            tracing::info!(
+                correlation_id = leadership.correlation_id,
+                "stale presence announce suppressed"
+            );
+            AnnounceBurstExecution {
+                report: AnnounceSendReport {
+                    disposition: AnnounceSendDisposition::Failed,
+                    correlation_id: leadership.correlation_id,
+                    ..AnnounceSendReport::default()
+                },
+                activity_recorded: false,
+            }
+        };
+        let report = execution.report;
+        // Capture origins merged while the builder/transport work was in
+        // progress before recording the lifecycle's single public entry.
+        let completed_leadership = state
+            .announce_coordinator
+            .lock()
+            .ok()
+            .and_then(|coordinator| coordinator.leadership(leadership.correlation_id))
+            .unwrap_or(leadership);
+        if !execution.activity_recorded {
+            record_presence_lifecycle_activity(
+                &state,
+                current_activity_origin,
+                &completed_leadership,
+                &report,
+            );
+        }
+
+        let success = matches!(report.disposition, AnnounceSendDisposition::Queued);
+        let follow_up = state
+            .announce_coordinator
+            .lock()
+            .ok()
+            .and_then(|mut coordinator| {
+                coordinator.finish(completed_leadership.correlation_id, success, Instant::now())
+            });
+        let Some(follow_up) = follow_up else {
+            break;
+        };
+
+        // Delivery ratchets intentionally coalesce identical wall-clock
+        // announce material. A semantic follow-up must cross that boundary
+        // before building its new complete presence bundle.
+        tokio::time::sleep(Duration::from_millis(1_050)).await;
+        current_correlation_id = follow_up.correlation_id;
+        current_activity_origin = state.activity_request_fence();
+    }
+}
+
+fn announce_activity_method(origins: &[AnnounceOrigin]) -> producer::AnnounceMethod {
+    if origins.len() != 1 {
+        return producer::AnnounceMethod::Coordinated;
+    }
+    match origins[0] {
+        AnnounceOrigin::Manual => producer::AnnounceMethod::Manual,
+        AnnounceOrigin::Startup => producer::AnnounceMethod::Startup,
+        AnnounceOrigin::Periodic => producer::AnnounceMethod::Periodic,
+        AnnounceOrigin::InterfaceOnline => producer::AnnounceMethod::InterfaceOnline,
+        AnnounceOrigin::Opportunistic => producer::AnnounceMethod::Opportunistic,
+        AnnounceOrigin::IdentityChanged => producer::AnnounceMethod::IdentityChanged,
+        AnnounceOrigin::ProfileChanged => producer::AnnounceMethod::ProfileChanged,
+        AnnounceOrigin::PropagationChanged => producer::AnnounceMethod::PropagationChanged,
+    }
+}
+
+fn announce_activity_components(report: &AnnounceSendReport) -> producer::AnnounceComponents {
+    match (report.propagation_queued, report.lxst_queued) {
+        (false, false) => producer::AnnounceComponents::LxmfDelivery,
+        (false, true) => producer::AnnounceComponents::LxmfDeliveryAndLxst,
+        (true, false) => producer::AnnounceComponents::LxmfDeliveryAndPropagation,
+        (true, true) => producer::AnnounceComponents::LxmfDeliveryPropagationAndLxst,
+    }
+}
+
+fn record_presence_lifecycle_activity(
+    state: &AppState,
+    activity_origin: ActivityRequestFence,
+    leadership: &AnnounceLeadership,
+    report: &AnnounceSendReport,
+) {
+    let Some(event) = presence_lifecycle_activity_event(leadership, report) else {
+        return;
+    };
+    record_activity_if_current(state, activity_origin, || Ok(event));
+}
+
+/// Record while `identity_switch_lock` is held. This is the final wire-send
+/// ownership seam: the same fence that authorizes transport admission also
+/// authorizes the one correlated Activity result before the lock is released.
+fn record_presence_lifecycle_activity_after_identity_lock(
+    state: &AppState,
+    activity_origin: ActivityRequestFence,
+    leadership: &AnnounceLeadership,
+    report: &AnnounceSendReport,
+) {
+    let Some(event) = presence_lifecycle_activity_event(leadership, report) else {
+        return;
+    };
+    let _ = state.activity.record_event_fenced(
+        || state.is_current_activity_request_fence_after_identity_lock(activity_origin),
+        || Ok(event),
+    );
+}
+
+fn record_current_presence_lifecycle_activity_after_identity_lock(
+    state: &AppState,
+    activity_origin: ActivityRequestFence,
+    leadership: &AnnounceLeadership,
+    report: &AnnounceSendReport,
+) {
+    let completed_leadership = state
+        .announce_coordinator
+        .lock()
+        .ok()
+        .and_then(|coordinator| coordinator.leadership(leadership.correlation_id))
+        .unwrap_or_else(|| leadership.clone());
+    record_presence_lifecycle_activity_after_identity_lock(
+        state,
+        activity_origin,
+        &completed_leadership,
+        report,
+    );
+}
+
+fn presence_lifecycle_activity_event(
+    leadership: &AnnounceLeadership,
+    report: &AnnounceSendReport,
+) -> Option<ProducerEvent> {
+    if report.disposition == AnnounceSendDisposition::AlreadyQueued {
+        return None;
+    }
+    let transition = if report.disposition == AnnounceSendDisposition::Queued
+        && report.lxmf_delivery_queued
+        && report.failed == 0
+    {
+        producer::RnsAnnounceTransition::Queued {
+            method: announce_activity_method(&leadership.origins),
+            components: announce_activity_components(report),
+            count: report.queued as u64,
+            correlation_id: leadership.activity_correlation_id,
+        }
+    } else {
+        producer::RnsAnnounceTransition::Failed {
+            method: announce_activity_method(&leadership.origins),
+            reason: if report.failed > 0 {
+                producer::AnnounceFailureReason::QueueFailed
+            } else {
+                producer::AnnounceFailureReason::NotReady
+            },
+        }
+    };
+    Some(producer::rns_announce_activity(
+        producer::RnsAnnounceActivity {
+            transition,
+            interface: None,
+        },
+    ))
+}
+
+type PresenceAnnouncePacket = ([u8; 16], Vec<u8>, bool);
+
+enum PresencePacketBuildAttempt {
+    Built {
+        packets: Vec<PresenceAnnouncePacket>,
+        delivery_coalesced: bool,
+        delivery_failed: bool,
+    },
+    Busy,
+    Poisoned,
+}
+
+fn try_build_presence_announce_packets(
+    state: &AppState,
+    correlation_id: u64,
+) -> PresencePacketBuildAttempt {
+    let mut lxmf = match state.lxmf.try_lock() {
+        Ok(lxmf) => lxmf,
+        Err(std::sync::TryLockError::WouldBlock) => return PresencePacketBuildAttempt::Busy,
+        Err(std::sync::TryLockError::Poisoned(_)) => {
+            return PresencePacketBuildAttempt::Poisoned;
+        }
+    };
+    let mut packets = Vec::new();
+    let mut delivery_coalesced = false;
+    let mut delivery_failed = false;
+    if let Some(mgr) = lxmf.as_mut() {
+        let propagation_packet = if state
+            .propagation_node_hosting_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            match mgr.create_propagation_announce_packet() {
+                Ok(raw) => Some((mgr.propagation_dest_hash, raw, false)),
+                Err(error) => {
+                    delivery_failed = true;
                     tracing::warn!(
-                        waited_ms = waited.as_millis() as u64,
-                        "announce waited on lxmf manager lock"
+                        correlation_id,
+                        %error,
+                        "propagation announce component build failed"
                     );
+                    None
                 }
-                if let Ok(raw) = mgr.create_announce_packet() {
+            }
+        } else {
+            None
+        };
+        // Build the delivery component last because its ratchet owns
+        // wall-clock coalescing state. A failed sibling build must not consume
+        // that ratchet when no bundle can be admitted.
+        if !delivery_failed {
+            match mgr.create_coordinated_announce_packet() {
+                Ok(raw) => {
                     packets.push((mgr.lxmf_dest_hash, raw, true));
+                    packets.extend(propagation_packet);
                 }
-                if state
-                    .propagation_node_hosting_enabled
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    if let Ok(raw) = mgr.create_propagation_announce_packet() {
-                        packets.push((mgr.propagation_dest_hash, raw, false));
-                    }
+                Err(lxmf::CoordinatedDeliveryAnnounceError::Coalesced) => {
+                    delivery_coalesced = true;
+                }
+                Err(lxmf::CoordinatedDeliveryAnnounceError::Failed(error)) => {
+                    delivery_failed = true;
+                    tracing::warn!(
+                        correlation_id,
+                        %error,
+                        "LXMF delivery announce component build failed"
+                    );
                 }
             }
         }
-        let tx = state
-            .rns
-            .read()
-            .ok()
-            .and_then(|r| r.as_ref().map(|mgr| mgr.handle.transport_tx.clone()));
-        (packets, tx)
+    }
+    PresencePacketBuildAttempt::Built {
+        packets,
+        delivery_coalesced,
+        delivery_failed,
+    }
+}
+
+async fn execute_announce_burst(
+    state: &AppState,
+    require_cached_online: bool,
+    activity_origin: ActivityRequestFence,
+    leadership: &AnnounceLeadership,
+) -> AnnounceBurstExecution {
+    let mut report = AnnounceSendReport {
+        correlation_id: leadership.correlation_id,
+        ..AnnounceSendReport::default()
+    };
+    let origin_set = leadership
+        .origins
+        .iter()
+        .map(|origin| origin.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    tracing::info!(
+        correlation_id = leadership.correlation_id,
+        origins = %origin_set,
+        identity_revision = leadership.revisions.identity,
+        content_revision = leadership.revisions.content,
+        interface_revision = leadership.revisions.interface,
+        "presence announce burst started"
+    );
+    if require_cached_online && matches!(any_interface_online_cached(state), Some(false)) {
+        tracing::warn!("announce skipped: no interfaces online");
+        report.failed = 1;
+        report.disposition = AnnounceSendDisposition::Failed;
+        return AnnounceBurstExecution {
+            report,
+            activity_recorded: false,
+        };
+    }
+    let lock_deadline = std::time::Instant::now() + ANNOUNCE_LXMF_BUILD_RETRY_WINDOW;
+    let (packets, delivery_failed) = loop {
+        if !state.is_current_activity_origin_fence(activity_origin) {
+            tracing::info!(
+                correlation_id = leadership.correlation_id,
+                "stale presence announce suppressed while waiting for LXMF"
+            );
+            break (Vec::new(), true);
+        }
+        match try_build_presence_announce_packets(state, leadership.correlation_id) {
+            PresencePacketBuildAttempt::Built {
+                packets,
+                delivery_coalesced: false,
+                delivery_failed,
+            } => break (packets, delivery_failed),
+            PresencePacketBuildAttempt::Built {
+                delivery_coalesced: true,
+                ..
+            } if std::time::Instant::now() < lock_deadline => {
+                // The delivery ratchet commits before returning packet bytes.
+                // Coalescing therefore proves only a same-second build, never
+                // prior transport acceptance. Retry into the next wall-clock
+                // interval instead of promoting it to false success.
+                tokio::time::sleep(ANNOUNCE_LXMF_BUILD_RETRY_INTERVAL).await;
+            }
+            PresencePacketBuildAttempt::Built {
+                delivery_coalesced: true,
+                ..
+            } => {
+                tracing::warn!(
+                    correlation_id = leadership.correlation_id,
+                    "presence announce retry window expired on delivery ratchet coalescing"
+                );
+                break (Vec::new(), true);
+            }
+            PresencePacketBuildAttempt::Busy if std::time::Instant::now() < lock_deadline => {
+                tokio::time::sleep(ANNOUNCE_LXMF_BUILD_RETRY_INTERVAL).await;
+            }
+            PresencePacketBuildAttempt::Busy => {
+                tracing::warn!(
+                    correlation_id = leadership.correlation_id,
+                    "presence announce retry window expired while the LXMF manager was busy"
+                );
+                break (Vec::new(), true);
+            }
+            PresencePacketBuildAttempt::Poisoned => {
+                tracing::warn!(
+                    correlation_id = leadership.correlation_id,
+                    "presence announce failed because the LXMF manager lock is unavailable"
+                );
+                break (Vec::new(), true);
+            }
+        }
     };
     report.packets = packets.len();
 
+    if delivery_failed || !packets.iter().any(|(_, _, is_delivery)| *is_delivery) {
+        report.failed = 1;
+        report.disposition = AnnounceSendDisposition::Failed;
+        return AnnounceBurstExecution {
+            report,
+            activity_recorded: false,
+        };
+    }
+
+    // Bind the prepared bytes and their final transport admission to the same
+    // exact identity/runtime lifecycle span. This covers same-identity RNS
+    // replacement as well as identity switches, and the guard remains held
+    // through the bounded channel admissions and correlated Activity record.
+    let _identity_lifecycle = state.identity_switch_lock.lock().await;
+    if !state.is_current_activity_request_fence_after_identity_lock(activity_origin) {
+        tracing::info!(
+            correlation_id = leadership.correlation_id,
+            "stale presence announce suppressed before transport admission"
+        );
+        report.failed = 1;
+        report.disposition = AnnounceSendDisposition::Failed;
+        return AnnounceBurstExecution {
+            report,
+            activity_recorded: false,
+        };
+    }
+    if matches!(any_interface_online_cached(state), Some(false)) {
+        tracing::warn!(
+            correlation_id = leadership.correlation_id,
+            "announce skipped after retry because no interface remains online"
+        );
+        report.failed = 1;
+        report.disposition = AnnounceSendDisposition::Failed;
+        record_current_presence_lifecycle_activity_after_identity_lock(
+            state,
+            activity_origin,
+            leadership,
+            &report,
+        );
+        return AnnounceBurstExecution {
+            report,
+            activity_recorded: true,
+        };
+    }
+    let transport_tx = state
+        .rns
+        .read()
+        .ok()
+        .and_then(|r| r.as_ref().map(|mgr| mgr.handle.transport_tx.clone()));
     let Some(tx) = transport_tx else {
-        record_activity_if_current(state, activity_origin, || {
-            Ok(producer::rns_announce_activity(
-                producer::RnsAnnounceActivity {
-                    transition: producer::RnsAnnounceTransition::Failed {
-                        method: producer::AnnounceMethod::Transport,
-                        reason: producer::AnnounceFailureReason::TransportUnavailable,
-                    },
-                    interface: None,
-                },
-            ))
-        });
-        return report;
+        report.failed = 1;
+        report.disposition = AnnounceSendDisposition::Failed;
+        record_current_presence_lifecycle_activity_after_identity_lock(
+            state,
+            activity_origin,
+            leadership,
+            &report,
+        );
+        return AnnounceBurstExecution {
+            report,
+            activity_recorded: true,
+        };
     };
 
     for (destination_hash, raw, is_lxmf_delivery) in packets {
-        match tx
-            .send(rns_transport::messages::TransportMessage::Outbound(
-                rns_transport::messages::OutboundRequest {
+        let packet_len = raw.len();
+        let fingerprint = hex::encode(&rns_crypto::sha::sha256(&raw)[..6]);
+        let (dispatch_tx, dispatch_rx) = tokio::sync::oneshot::channel();
+        let admitted = tokio::time::timeout(
+            ANNOUNCE_QUEUE_ADMISSION_WAIT,
+            tx.send(rns_transport::messages::TransportMessage::SendPacket {
+                request: rns_transport::messages::OutboundRequest {
                     raw: Bytes::from(raw),
                     destination_hash,
                 },
-            ))
-            .await
-        {
-            Ok(_) => {
+                attached_interface: None,
+                receipt: None,
+                result_tx: dispatch_tx,
+            }),
+        )
+        .await;
+        let dispatch = if matches!(admitted, Ok(Ok(()))) {
+            tokio::time::timeout(ANNOUNCE_INTERFACE_DISPATCH_WAIT, dispatch_rx)
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            None
+        };
+        match dispatch {
+            Some(rns_transport::messages::OutboundDispatchResult::Sent) => {
                 report.queued += 1;
                 if is_lxmf_delivery {
+                    report.lxmf_delivery_queued = true;
                     state
                         .last_lxmf_delivery_announce_at_ms
                         .store(unix_now_ms(), Ordering::Relaxed);
+                } else {
+                    report.propagation_queued = true;
                 }
-                tracing::info!(dest = %short_id(&hex::encode(destination_hash)), "announce sent");
-                record_activity_if_current(state, activity_origin, || {
-                    Ok(producer::rns_announce_activity(
-                        producer::RnsAnnounceActivity {
-                            transition: producer::RnsAnnounceTransition::Sent {
-                                method: if is_lxmf_delivery {
-                                    producer::AnnounceMethod::LxmfDelivery
-                                } else {
-                                    producer::AnnounceMethod::Transport
-                                },
-                            },
-                            interface: None,
-                        },
-                    ))
-                });
+                tracing::info!(
+                    correlation_id = leadership.correlation_id,
+                    dest = %short_id(&hex::encode(destination_hash)),
+                    packet_len,
+                    packet_fingerprint = %fingerprint,
+                    "announce accepted by Reticulum interface layer"
+                );
             }
-            Err(_) => {
+            Some(rns_transport::messages::OutboundDispatchResult::NoInterface) => {
                 report.failed += 1;
-                tracing::warn!(reason = "send_failed", "Failed to send announce");
-                record_activity_if_current(state, activity_origin, || {
-                    Ok(producer::rns_announce_activity(
-                        producer::RnsAnnounceActivity {
-                            transition: producer::RnsAnnounceTransition::Failed {
-                                method: if is_lxmf_delivery {
-                                    producer::AnnounceMethod::LxmfDelivery
-                                } else {
-                                    producer::AnnounceMethod::Transport
-                                },
-                                reason: producer::AnnounceFailureReason::QueueFailed,
-                            },
-                            interface: None,
-                        },
-                    ))
-                });
+                tracing::warn!(
+                    correlation_id = leadership.correlation_id,
+                    reason = "no_interface",
+                    dest = %short_id(&hex::encode(destination_hash)),
+                    packet_len,
+                    packet_fingerprint = %fingerprint,
+                    "No Reticulum interface accepted announce"
+                );
+                if is_lxmf_delivery {
+                    break;
+                }
+            }
+            Some(rns_transport::messages::OutboundDispatchResult::ReceiptCollision) | None => {
+                report.failed += 1;
+                tracing::warn!(
+                    correlation_id = leadership.correlation_id,
+                    reason = "dispatch_failed",
+                    dest = %short_id(&hex::encode(destination_hash)),
+                    packet_len,
+                    packet_fingerprint = %fingerprint,
+                    "Failed to dispatch announce to Reticulum interface layer"
+                );
+                if is_lxmf_delivery {
+                    // No sibling presence component may be admitted without
+                    // the delivery component that binds it to this identity.
+                    break;
+                }
             }
         }
     }
 
     #[cfg(feature = "lxst-voice")]
-    match voice::announce_if_running(state).await {
-        Ok(true) => {
-            report.packets += 1;
-            report.queued += 1;
-            tracing::info!("LXST telephony announce queued");
-            record_activity_if_current(state, activity_origin, || {
-                Ok(producer::rns_announce_activity(
-                    producer::RnsAnnounceActivity {
-                        transition: producer::RnsAnnounceTransition::Sent {
-                            method: producer::AnnounceMethod::LxstService,
-                        },
-                        interface: None,
-                    },
-                ))
-            });
+    if report.lxmf_delivery_queued {
+        match tokio::time::timeout(
+            ANNOUNCE_QUEUE_ADMISSION_WAIT,
+            voice::announce_if_running(state),
+        )
+        .await
+        {
+            Ok(Ok(true)) => {
+                report.packets += 1;
+                report.queued += 1;
+                report.lxst_queued = true;
+                tracing::info!("LXST telephony announce queued");
+            }
+            Ok(Ok(false)) => {
+                tracing::debug!("LXST telephony announce skipped: voice service is not running");
+            }
+            Ok(Err(_)) | Err(_) => {
+                report.packets += 1;
+                report.failed += 1;
+                tracing::warn!(
+                    reason = "queue_failed",
+                    "Failed to queue LXST telephony announce"
+                );
+            }
         }
-        Ok(false) => {
-            tracing::debug!("LXST telephony announce skipped: voice service is not running");
-        }
-        Err(_) => {
-            report.packets += 1;
-            report.failed += 1;
-            tracing::warn!(
-                reason = "queue_failed",
-                "Failed to queue LXST telephony announce"
-            );
-            record_activity_if_current(state, activity_origin, || {
-                Ok(producer::rns_announce_activity(
-                    producer::RnsAnnounceActivity {
-                        transition: producer::RnsAnnounceTransition::Failed {
-                            method: producer::AnnounceMethod::LxstService,
-                            reason: producer::AnnounceFailureReason::QueueFailed,
-                        },
-                        interface: None,
-                    },
-                ))
-            });
-        }
+    } else {
+        tracing::debug!(
+            correlation_id = leadership.correlation_id,
+            "LXST telephony announce suppressed because delivery was not admitted"
+        );
     }
 
-    report
+    report.disposition = if report.queued > 0 && report.failed == 0 {
+        AnnounceSendDisposition::Queued
+    } else {
+        AnnounceSendDisposition::Failed
+    };
+    tracing::info!(
+        correlation_id = leadership.correlation_id,
+        packets = report.packets,
+        queued = report.queued,
+        failed = report.failed,
+        disposition = ?report.disposition,
+        "presence announce burst completed"
+    );
+    record_current_presence_lifecycle_activity_after_identity_lock(
+        state,
+        activity_origin,
+        leadership,
+        &report,
+    );
+    AnnounceBurstExecution {
+        report,
+        activity_recorded: true,
+    }
 }
 
 // FIELD_FILE_ATTACHMENTS 0x05 = msgpack `[[filename, bytes], …]`.
@@ -4595,33 +5129,7 @@ async fn push_stats_once(state: &AppState) {
 
     let iface_stats = match iface_result {
         Some(rns_transport::messages::TransportQueryResponse::InterfaceStats(s)) => {
-            let interfaces: Vec<serde_json::Value> = s
-                .iter()
-                .map(|e| {
-                    json!({
-                        "name": e.name, "rxb": e.rx_bytes, "txb": e.tx_bytes,
-                        "online": e.online, "bitrate": e.bitrate, "mtu": e.mtu, "mode": e.mode,
-                        "role": e.role,
-                        "announce_queue": e.announce_queue,
-                        "held_announces": e.held_announces,
-                        "incoming_announce_frequency": e.incoming_announce_frequency,
-                        "outgoing_announce_frequency": e.outgoing_announce_frequency,
-                        "incoming_pr_frequency": e.incoming_pr_frequency,
-                        "outgoing_pr_frequency": e.outgoing_pr_frequency,
-                        "burst_active": e.burst_active,
-                        "burst_activated": e.burst_activated,
-                        "pr_burst_active": e.pr_burst_active,
-                        "pr_burst_activated": e.pr_burst_activated,
-                        "announce_rate_target": e.announce_rate_target,
-                        "announce_rate_grace": e.announce_rate_grace,
-                        "announce_rate_penalty": e.announce_rate_penalty,
-                        "announce_cap": e.announce_cap,
-                        "ifac_size": e.ifac_size,
-                        "tx_drops": e.tx_drops,
-                    })
-                })
-                .collect();
-            json!({ "interfaces": interfaces })
+            state.interface_stats_payload(&s)
         }
         _ => json!({ "interfaces": [] }),
     };
@@ -4908,15 +5416,17 @@ async fn poll_stats_loop(
                 Some(rns_transport::messages::TransportQueryResponse::InterfaceStats(s)) => {
                     for iface in &s {
                         let name = iface.name.as_str();
-                        let online = iface.online;
+                        let online = state.effective_interface_online(iface.id, iface.online);
                         let burst_active = iface.burst_active;
                         let held_announces = iface.held_announces;
                         let key = iface.id;
+                        let rnode_activity_covered =
+                            state.is_rnode_activity_interface_covered(iface.id);
                         let (state_changed, emit_generic_state) = observe_polled_interface_state(
                             &mut prev_online,
                             key,
                             online,
-                            state.is_rnode_activity_interface_covered(iface.id),
+                            rnode_activity_covered,
                         );
                         if state_changed {
                             if emit_generic_state {
@@ -4942,31 +5452,23 @@ async fn poll_stats_loop(
                                 last_interface_announce.elapsed() >= Duration::from_secs(30),
                             ) {
                                 last_interface_announce = std::time::Instant::now();
+                                // RNode readiness advances this revision at its
+                                // exact Ready boundary before publishing stats.
+                                // Generic interfaces have no narrower signal,
+                                // so their first online observation owns it.
+                                if !rnode_activity_covered {
+                                    state.bump_announce_interface_revision();
+                                }
                                 let announce_state = state.clone();
                                 let announce_activity_origin = poll_activity_origin;
                                 tokio::spawn(async move {
                                     tokio::time::sleep(Duration::from_secs(2)).await;
-                                    let report = send_announce_from_origin(
+                                    let _ = send_typed_announce_from_origin(
                                         &announce_state,
+                                        AnnounceOrigin::InterfaceOnline,
                                         announce_activity_origin,
                                     )
                                     .await;
-                                    if report.queued > 0 {
-                                        record_activity_if_current(
-                                            &announce_state,
-                                            announce_activity_origin,
-                                            || {
-                                                Ok(producer::rns_announce_activity(
-                                                    producer::RnsAnnounceActivity {
-                                                        transition: producer::RnsAnnounceTransition::Sent {
-                                                            method: producer::AnnounceMethod::InterfaceOnline,
-                                                        },
-                                                        interface: None,
-                                                    },
-                                                ))
-                                            },
-                                        );
-                                    }
                                 });
                             }
                         }
@@ -4988,30 +5490,7 @@ async fn poll_stats_loop(
                         prev_held_announces.insert(key, held_announces);
                     }
 
-                    let interfaces: Vec<serde_json::Value> = s.iter().map(|e| {
-                        json!({
-                            "name": e.name, "rxb": e.rx_bytes, "txb": e.tx_bytes,
-                            "online": e.online, "bitrate": e.bitrate, "mtu": e.mtu, "mode": e.mode,
-                            "role": e.role,
-                            "announce_queue": e.announce_queue,
-                            "held_announces": e.held_announces,
-                            "incoming_announce_frequency": e.incoming_announce_frequency,
-                            "outgoing_announce_frequency": e.outgoing_announce_frequency,
-                            "incoming_pr_frequency": e.incoming_pr_frequency,
-                            "outgoing_pr_frequency": e.outgoing_pr_frequency,
-                            "burst_active": e.burst_active,
-                            "burst_activated": e.burst_activated,
-                            "pr_burst_active": e.pr_burst_active,
-                            "pr_burst_activated": e.pr_burst_activated,
-                            "announce_rate_target": e.announce_rate_target,
-                            "announce_rate_grace": e.announce_rate_grace,
-                            "announce_rate_penalty": e.announce_rate_penalty,
-                            "announce_cap": e.announce_cap,
-                            "ifac_size": e.ifac_size,
-                            "tx_drops": e.tx_drops,
-                        })
-                    }).collect();
-                    json!({ "interfaces": interfaces })
+                    state.interface_stats_payload(&s)
                 }
                 _ => json!({ "interfaces": [] }),
             };
@@ -5082,15 +5561,12 @@ async fn poll_stats_loop(
                 let mut peer_activity_updates: Vec<db::IdentityActivityUpdate> = Vec::new();
                 let mut peer_activity_hashes: Vec<String> = Vec::new();
                 let mut delivery_trigger_hashes: Vec<[u8; 16]> = Vec::new();
+                let mut identities_changed = false;
+                let mut router_changed = false;
+                let mut changed_ratchet_hashes = Vec::new();
                 // Aspect-agnostic: crypto cache, announce_history, contact-name refresh.
                 if let Ok(mut lxmf) = state.lxmf.lock() {
                     if let Some(mgr) = lxmf.as_mut() {
-                        let mut identities_changed = false;
-                        let mut router_changed = false;
-                        let mut changed_ratchets: Vec<(
-                            String,
-                            rns_identity::ratchet::ReceivedRatchet,
-                        )> = Vec::new();
                         for a in &announces {
                             let dest_hex = hex::encode(a.dest_hash);
                             tracing::debug!(
@@ -5105,12 +5581,8 @@ async fn poll_stats_loop(
                                 let (id_changed, ratchet_changed) =
                                     mgr.update_remote_crypto(&dest_hex, pk, a.ratchet.as_ref());
                                 identities_changed |= id_changed;
-                                if let Some(rr) = mgr
-                                    .received_ratchets
-                                    .get(&dest_hex)
-                                    .filter(|_| ratchet_changed)
-                                {
-                                    changed_ratchets.push((dest_hex.clone(), *rr));
+                                if ratchet_changed {
+                                    changed_ratchet_hashes.push(dest_hex.clone());
                                 }
                                 if is_new {
                                     tracing::debug!(
@@ -5126,48 +5598,26 @@ async fn poll_stats_loop(
                                 a.app_data.as_deref(),
                             );
                         }
-                        // Persist only announce-derived deltas, off the poll
-                        // loop; the ring and full rewrites stay on the
-                        // rotation/periodic/shutdown saves. Stamp costs persist
-                        // per batch like Python's delivery announce handler.
-                        if router_changed {
-                            mgr.save_router_state();
-                        }
-                        if identities_changed || !changed_ratchets.is_empty() {
-                            let ratchet_dir = mgr.ratchets_dir();
-                            let ki_blob = identities_changed.then(|| mgr.known_identities_blob());
-                            tracing::debug!(
-                                known_identities = mgr.known_identities.len(),
-                                changed_ratchets = changed_ratchets.len(),
-                                router_state_changed = router_changed,
-                                "announce-derived crypto state persisted"
-                            );
-                            tokio::task::spawn_blocking(move || {
-                                let received_dir = ratchet_dir.join("received");
-                                std::fs::create_dir_all(&received_dir).ok();
-                                for (hash_hex, rr) in &changed_ratchets {
-                                    let path = received_dir.join(format!("{hash_hex}.ratchet"));
-                                    if rr.save(&path).is_err() {
-                                        tracing::warn!(
-                                            reason = "write_failed",
-                                            "Failed to persist received ratchet"
-                                        );
-                                    }
-                                }
-                                if let Some(blob) = ki_blob {
-                                    let ki_path = ratchet_dir.join("known_identities");
-                                    if rns_identity::persistence::atomic_write(&ki_path, &blob)
-                                        .is_err()
-                                    {
-                                        tracing::warn!(
-                                            reason = "write_failed",
-                                            "Failed to save known identities"
-                                        );
-                                    }
-                                }
-                            });
-                        }
                     }
+                }
+                if identities_changed || !changed_ratchet_hashes.is_empty() || router_changed {
+                    let persistence_state = state.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = crate::lxmf_persistence::persist_current_delta(
+                            &persistence_state,
+                            identities_changed,
+                            &changed_ratchet_hashes,
+                            router_changed,
+                            "announce_ingress",
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                %error,
+                                "announce-derived LXMF persistence failed"
+                            );
+                        }
+                    });
                 }
 
                 if let Ok(mut history) = state.announce_history.write() {
