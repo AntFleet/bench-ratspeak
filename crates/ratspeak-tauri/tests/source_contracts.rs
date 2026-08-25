@@ -107,6 +107,8 @@ fn channels_keep_hubs_live_only_and_wire_bounded_local_history_across_the_produc
         read_source(root.join("dashboard/static/js/channels.js")).expect("channels js");
     let channels_css =
         read_source(root.join("dashboard/static/css/09-channels.css")).expect("channels css");
+    let ui_shared =
+        read_source(root.join("dashboard/static/js/ui_shared.js")).expect("shared ui js");
     let responsive_css =
         read_source(root.join("dashboard/static/css/13-responsive.css")).expect("responsive css");
     let nav_js = read_source(root.join("dashboard/static/js/nav.js")).expect("nav js");
@@ -258,12 +260,11 @@ fn channels_keep_hubs_live_only_and_wire_bounded_local_history_across_the_produc
     assert!(channels_js.contains("Load earlier"));
     assert!(!channels_js.contains("localStorage.setItem"));
     assert!(channels_js.contains("function _channelsRenderMemberDetail"));
-    assert!(channels_js.contains("function _channelsApplyComposerTypingPolicy"));
-    assert!(channels_js.contains("function _channelsHandleComposerBeforeInput"));
-    assert!(channels_js.contains("event.inputType !== 'insertReplacementText'"));
-    assert!(
-        channels_js.contains("_channelsApplyComposerTypingPolicy(input, useMobileTypingDefaults)")
-    );
+    assert!(ui_shared.contains("RS.composer.applyTypingPolicy = function(input)"));
+    assert!(ui_shared.contains("RS.composer.bindTypingPolicy = function(input)"));
+    assert!(ui_shared.contains("event.inputType !== 'insertReplacementText'"));
+    assert!(channels_js.contains("RS.composer.bindTypingPolicy(input);"));
+    assert!(!channels_js.contains("function _channelsApplyComposerTypingPolicy"));
     assert!(channels_js.contains("PeersCache.enriched()"));
     assert!(channels_js.contains("services.indexOf('lxmf.delivery')"));
     assert!(channels_js.contains("disableAutoCorrect(roomInput)"));
@@ -1164,6 +1165,72 @@ fn privacy_announce_usage_setting_is_wired() {
 }
 
 #[test]
+fn android_ble_rnode_auto_resume_is_persisted_adapter_aware_and_single_owned() {
+    let root = repo_root();
+    let index = read_source(root.join("dashboard/index.html")).expect("dashboard index");
+    let settings = read_source(root.join("dashboard/static/js/settings.js")).expect("settings js");
+    let health = read_source(root.join("dashboard/static/js/health.js")).expect("health js");
+    let interfaces = read_source(root.join("crates/ratspeak-tauri/src/commands/interfaces.rs"))
+        .expect("interface commands");
+    let state =
+        read_source(root.join("crates/ratspeak-runtime/src/state.rs")).expect("runtime state");
+    let platform = read_source(root.join("crates/ratspeak-runtime/src/mobile_platform.rs"))
+        .expect("mobile platform");
+    let native = read_source(root.join("src-tauri/src/mobile_native.rs")).expect("native bridge");
+    let kotlin_root = root.join("src-tauri/gen/android/app/src/main/java/org/ratspeak/android");
+    let supervisor = read_source(kotlin_root.join("RatspeakBleRnodeSupervisor.kt"))
+        .expect("BLE RNode supervisor");
+    let gatt =
+        read_source(kotlin_root.join("RatspeakBleGatt.kt")).expect("BLE RNode physical generation");
+    let native_bridge =
+        read_source(kotlin_root.join("RatspeakNativeBridge.kt")).expect("Android native bridge");
+
+    let general_panel = index
+        .split("id=\"panel-settings-general\"")
+        .nth(1)
+        .and_then(|tail| tail.split("id=\"panel-settings-channels\"").next())
+        .expect("General settings panel");
+    let privacy_panel = index
+        .split("id=\"panel-settings-privacy\"")
+        .nth(1)
+        .and_then(|tail| tail.split("id=\"panel-settings-network\"").next())
+        .expect("Privacy settings panel");
+    assert!(
+        privacy_panel
+            .contains("id=\"settings-row-android-rnode-auto-resume\" style=\"display:none;\"")
+    );
+    assert!(!general_panel.contains("settings-row-android-rnode-auto-resume"));
+    assert!(privacy_panel.contains("Auto-reconnect radios"));
+    assert!(privacy_panel.contains("Reconnect Bluetooth RNodes automatically."));
+    assert!(
+        settings.contains("androidRnodeAutoResumeRow.style.display = isAndroid() ? '' : 'none'")
+    );
+    assert!(settings.contains("set_android_ble_rnode_auto_resume"));
+    assert!(health.contains("auto_resume_disabled: 'Reconnect paused'"));
+
+    assert!(interfaces.contains("pub async fn set_android_ble_rnode_auto_resume"));
+    assert!(interfaces.contains("db::try_set_setting(&p, \"android_ble_rnode_auto_resume\""));
+    assert!(interfaces.contains("bridge.set_android_ble_rnode_auto_resume(enabled)"));
+    assert!(state.contains(".unwrap_or(true);"));
+    assert!(state.contains("android_ble_rnode_auto_resume: AtomicBool"));
+    assert!(platform.contains("fn set_android_ble_rnode_auto_resume(&self, _enabled: bool)"));
+    assert!(native.contains("fn set_android_ble_rnode_auto_resume(&self, enabled: bool)"));
+    assert!(native_bridge.contains("fun setBleRnodeAutoResume(enabled: Boolean)"));
+
+    assert!(supervisor.contains("private val autoResume = AtomicBoolean(true)"));
+    assert!(supervisor.contains("private fun waitForBluetooth(entry: Entry)"));
+    assert!(supervisor.contains("bluetoothEnabled(entry.context) == false"));
+    assert!(supervisor.contains("finishTerminal(entry, FAILURE_AUTO_RESUME_DISABLED)"));
+    assert!(supervisor.contains("physical.disconnect(graceful = false)"));
+    assert!(!supervisor.contains("BluetoothAdapter.ACTION_STATE_CHANGED"));
+    assert!(!supervisor.contains("Thread.sleep(slice)"));
+    assert!(gatt.contains("BluetoothAdapter.ACTION_STATE_CHANGED"));
+    assert!(gatt.contains("onAdapterUnavailable(state)"));
+    assert!(gatt.contains("running.set(false)"));
+    assert!(gatt.contains("closeBridgeClient()"));
+}
+
+#[test]
 fn incoming_lxmf_limit_setting_is_normal_default_on_and_backend_authoritative() {
     let root = repo_root();
     let index = read_source(root.join("dashboard/index.html")).expect("dashboard index");
@@ -1445,6 +1512,8 @@ fn dynamic_rnode_activity_monitors_are_exact_covered_and_ownership_gated() {
         .expect("RNode Activity monitor");
     let runtime_state =
         read_source(root.join("crates/ratspeak-runtime/src/state.rs")).expect("runtime state");
+    let runtime_lib =
+        read_source(root.join("crates/ratspeak-runtime/src/lib.rs")).expect("runtime poll loop");
 
     let pending_declaration = runtime_monitor
         .find("pub struct PendingRNodeActivityMonitor")
@@ -1455,6 +1524,9 @@ fn dynamic_rnode_activity_monitors_are_exact_covered_and_ownership_gated() {
         .expect("pending monitor attributes");
     assert!(!pending_attributes.contains("#[derive"));
     assert!(runtime_monitor.contains("origin: RNodeActivityOrigin"));
+    assert!(runtime_monitor.contains("state.set_rnode_product_readiness"));
+    assert!(runtime_state.contains("rnode_product_readiness:"));
+    assert!(runtime_state.contains("pub fn effective_interface_online("));
     let runtime_activation = rust_function_block(&runtime_monitor, "activate");
     assert!(runtime_activation.contains("self.origin"));
     assert!(
@@ -1473,10 +1545,63 @@ fn dynamic_rnode_activity_monitors_are_exact_covered_and_ownership_gated() {
         .find(".await_ready(RNODE_READINESS_TIMEOUT)")
         .expect("exact observer readiness wait");
     assert!(cover < readiness_wait, "coverage must precede readiness");
-    assert!(shared_wait.contains("covered.then(||"));
-    assert!(shared_wait.contains(
-        "PendingRNodeActivityMonitor::new(spawned.observer.clone(), ready_snapshot, origin)"
-    ));
+    assert!(shared_wait.contains("if !covered"));
+    assert!(shared_wait.contains("RnodeReadyStatsPublicationFailure::SessionReplaced"));
+    assert!(
+        shared_wait
+            .contains("state.set_rnode_product_readiness(spawned.interface_id, origin, true)")
+    );
+    assert!(shared_wait.contains("PendingRNodeActivityMonitor::new"));
+    let ready_set = shared_wait
+        .find("state.set_rnode_product_readiness(spawned.interface_id, origin, true)")
+        .expect("exact product-ready publication");
+    let semantic_revision = shared_wait
+        .find("state.bump_announce_interface_revision()")
+        .expect("Ready semantic revision");
+    let stats_barrier = shared_wait
+        .find("publish_exact_ready_stats(state, spawned, origin).await")
+        .expect("best-effort authoritative Ready stats barrier");
+    let monitor_seed = shared_wait
+        .find("PendingRNodeActivityMonitor::new")
+        .expect("pre-publication monitor seed");
+    assert!(
+        readiness_wait < ready_set
+            && ready_set < semantic_revision
+            && semantic_revision < monitor_seed
+            && monitor_seed < stats_barrier,
+        "Ready must retain its exact monitor before the best-effort stats barrier"
+    );
+    assert!(shared_wait.contains("Err(failure) => return Err(failure)"));
+
+    let stats_wait = rust_function_block(&readiness, "publish_exact_ready_stats");
+    assert!(stats_wait.contains("TransportQuery::GetInterfaceStats"));
+    assert!(stats_wait.contains("handle.query_control("));
+    assert!(stats_wait.contains("state.publish_ready_rnode_interface_stats("));
+    assert!(readiness.contains("RnodeReadyStatsPublicationFailure::Timeout"));
+    assert!(readiness.contains("RnodeReadyStatsPublicationFailure::ObservationLost"));
+    assert!(readiness.contains("RnodeReadyStatsPublicationFailure::SessionReplaced"));
+
+    let stats_projection =
+        rust_function_block(&runtime_state, "interface_stats_payload_with_readiness");
+    assert!(stats_projection.contains("entry.online && product_ready"));
+    assert!(stats_projection.contains("\"rxb\": entry.rx_bytes"));
+    assert!(stats_projection.contains("\"txb\": entry.tx_bytes"));
+    assert_eq!(
+        runtime_lib
+            .matches("state.interface_stats_payload(&s)")
+            .count(),
+        2,
+        "eager and periodic stats must share the AppState projection"
+    );
+    assert!(!runtime_lib.contains("\"rxb\": e.rx_bytes"));
+    let stats_publish = rust_function_block(&runtime_state, "publish_ready_rnode_interface_stats");
+    assert!(stats_publish.contains("entry.id == interface_id && entry.online"));
+    assert!(stats_publish.contains("Self::interface_stats_payload_with_readiness"));
+    assert!(stats_publish.contains("self.emit_to_all(\"stats_update\", snapshot)"));
+
+    let monitor_loop = rust_function_block(&runtime_monitor, "run_ready_rnode_activity_monitor");
+    assert!(monitor_loop.contains("RNodeActivitySignal::Online"));
+    assert!(monitor_loop.contains("state.bump_announce_interface_revision()"));
 
     let owned_wait = rust_function_block(&interfaces, "await_owned_rnode_ready");
     assert!(owned_wait.contains("origin: RNodeActivityOrigin"));
@@ -1609,16 +1734,30 @@ fn android_ble_rnode_bridge_retries_writes_and_fallback_detaches() {
             "src-tauri/gen/android/app/src/main/java/org/ratspeak/android/RatspeakBleGatt.kt",
         ))
         .expect("android BLE GATT bridge");
+    let policy = read_source(root.join(
+        "src-tauri/gen/android/app/src/main/java/org/ratspeak/android/RatspeakMobilePolicy.kt",
+    ))
+    .expect("android BLE mobile policy");
 
     assert!(gatt.contains("private val RNODE_DETACH_FRAME = byteArrayOf("));
     assert!(gatt.contains("0xC0.toByte(), 0x06, 0x00, 0xC0.toByte()"));
     assert!(gatt.contains("0xC0.toByte(), 0x0A, 0xFF.toByte(), 0xC0.toByte()"));
-    assert!(gatt.contains("private const val BLE_WRITE_REJECT_TIMEOUT_MS"));
+    assert!(policy.contains("const val RNODE_GATT_ENQUEUE_TIMEOUT_MS = 1_200L"));
+    assert!(policy.contains("const val RNODE_GATT_CALLBACK_TIMEOUT_MS = 5_000L"));
+    assert!(policy.contains("const val RNODE_GATT_WRITE_PACING_MS = 12L"));
+    assert!(gatt.contains("RatspeakMobilePolicy.RNODE_GATT_ENQUEUE_TIMEOUT_MS"));
+    assert!(gatt.contains("RatspeakMobilePolicy.RNODE_GATT_CALLBACK_TIMEOUT_MS"));
     assert!(gatt.contains("private fun enqueueBleWriteLocked("));
     assert!(gatt.contains("attempts++"));
     assert!(gatt.contains("Thread.sleep(BLE_WRITE_REJECT_RETRY_MS)"));
-    assert!(gatt.contains("Thread.sleep(BLE_WRITE_PACING_MS)"));
-    assert!(gatt.contains("observeRustDetachBytes(readBuf, off, end)"));
+    assert!(gatt.contains("Thread.sleep(RatspeakMobilePolicy.RNODE_GATT_WRITE_PACING_MS)"));
+    assert!(gatt.contains("RatspeakMobilePolicy.RnodeWriteMode.WITH_RESPONSE"));
+    assert!(gatt.contains("NativeBridgeOutboundKissCoalescer("));
+    assert!(gatt.contains("NativeBridgeTcpWriter("));
+    assert!(gatt.contains("NativeBridgeControlQuiescence("));
+    assert!(gatt.contains("writer?.enqueueInbound(record.wire)"));
+    assert!(gatt.contains("writer?.enqueueControl(record.wire)"));
+    assert!(gatt.contains("observeRustDetachBytes(chunk.wire, 0, chunk.wire.size)"));
     assert!(gatt.contains("sendRnodeDetachFallbackIfNeeded(\"explicit disconnect\")"));
     assert!(gatt.contains("if (rustDetachObserved.get()) return"));
     assert!(gatt.contains("fun forwardClientGenerations(listener: ServerSocket)"));
@@ -2500,7 +2639,11 @@ fn process_diagnostics_are_explicit_opt_in() {
 
     assert!(source.contains("fn diagnostics_enabled()"));
     assert!(source.contains("env_flag(\"RATSPEAK_DIAGNOSTICS\")"));
-    assert!(source.contains("if !diagnostics_enabled()"));
+    assert!(source.contains("fn process_diagnostics_enabled()"));
+    assert!(source.contains("fn process_diagnostics_enabled_for_build("));
+    assert!(source.contains("cfg!(all(target_os = \"ios\", debug_assertions))"));
+    assert!(source.contains("explicit_opt_in || ios_debug_build"));
+    assert!(source.contains("if !process_diagnostics_enabled()"));
     assert!(source.contains("fn diagnostic_file_enabled()"));
     assert!(source.contains("RATSPEAK_DIAGNOSTIC_FILE"));
     assert!(!source.contains("const DEFAULT_FILTER"));
@@ -2515,6 +2658,11 @@ fn process_diagnostics_are_explicit_opt_in() {
     assert!(policy.contains("pub fn target_allowed(target: &str) -> bool"));
     assert!(policy.contains("pub fn metadata_allowed(metadata: &tracing::Metadata<'_>) -> bool"));
     assert!(policy.contains("PROHIBITED_FIELD_NAMES"));
+    assert!(policy.contains(
+        "const SAFE_BLE_LIFECYCLE_TARGET: &str = \"rns_interface::ble_rnode::lifecycle\""
+    ));
+    assert!(policy.contains("const SAFE_BLE_LIFECYCLE_FIELDS: &[&str]"));
+    assert!(policy.contains("fn safe_ble_lifecycle_metadata("));
     for denied in ["rns_interface", "lxmf_core::router", "ble_diag"] {
         assert!(policy.contains(denied));
     }
@@ -2522,6 +2670,48 @@ fn process_diagnostics_are_explicit_opt_in() {
     assert!(!core.contains("spawn_ble_diag_broadcaster"));
     assert!(!ble.contains("subscribe_ble_diag"));
     assert!(!events.contains("RS.listen('ble_diag'"));
+}
+
+#[test]
+fn rsreticulum_ble_lifecycle_diagnostics_use_one_closed_privacy_safe_callsite() {
+    let root = repo_root();
+    let policy = read_source(root.join("crates/ratspeak-tauri/src/diagnostics.rs"))
+        .expect("diagnostics target policy");
+    let ble = read_source(root.join("../rsReticulum/crates/rns-interface/src/ble_rnode.rs"))
+        .expect("rsReticulum BLE RNode source");
+    let helper = rust_function_block(&ble, "trace_ble_lifecycle");
+
+    assert!(policy.contains("rns_interface::ble_rnode::lifecycle"));
+    assert_eq!(
+        ble.matches("target: BLE_LIFECYCLE_TRACE_TARGET").count(),
+        1,
+        "the reviewed target must have one structured emission callsite"
+    );
+    assert!(helper.contains("stage: &'static str"));
+    assert!(helper.contains("result_class: &'static str"));
+    assert!(helper.contains("tx_read: Option<bool>"));
+    assert!(helper.contains("tx_notify: Option<bool>"));
+    assert!(helper.contains("\"BLE RNode generation lifecycle\""));
+    assert!(helper.contains("tracing::info!("));
+    for prohibited in [
+        "address",
+        "device",
+        "error",
+        "name",
+        "packet",
+        "passkey",
+        "payload",
+        "peripheral",
+        "pin",
+        "uri",
+        "uuid",
+        "value",
+    ] {
+        assert!(
+            !helper.contains(prohibited),
+            "privacy-safe BLE lifecycle helper must not accept {prohibited}"
+        );
+    }
 }
 
 #[test]
@@ -2907,14 +3097,13 @@ fn interface_command_lifecycles_use_origin_fences_truthful_terminals_and_scoped_
     assert!(!add_lora.contains("online.load(std::sync::atomic::Ordering::SeqCst)"));
     assert!(interfaces.contains("teardown_spawned_rnode_exact(handle, spawned)"));
     let freshness_transaction = add_lora
-        .split(
-            "let (operation_lease, fresh_marker, existing_rnode_port, handoff_targets, config_written)",
-        )
-        .nth(1)
-        .and_then(|tail| tail.split("let fresh_add = fresh_marker.is_some()").next())
+        .split("if !config_written")
+        .next()
         .expect("fresh BLE add config transaction");
     assert!(freshness_transaction.contains("with_rns_config_lock"));
     assert!(freshness_transaction.contains("begin_rnode_lifecycle_operation"));
+    assert!(freshness_transaction.contains("deferred_fresh_ble_config"));
+    assert!(freshness_transaction.contains("port.starts_with(\"ble://\")"));
     let stale_clear = freshness_transaction
         .find("mark_lora_add_freshness(&config_dir, &name, false)")
         .expect("stale marker clear");
@@ -2927,6 +3116,21 @@ fn interface_command_lifecycles_use_origin_fences_truthful_terminals_and_scoped_
     assert!(stale_clear < config_write && config_write < marker_install);
     assert!(add_lora.contains("clear_fresh_lora_add_marker"));
     assert!(add_lora.contains("rollback_fresh_lora_add_marker"));
+    let readiness = add_lora
+        .find("await_owned_rnode_ready")
+        .expect("observed readiness boundary");
+    let deferred_commit = add_lora
+        .rfind("crate::rns_config::add_rnode_interface")
+        .expect("post-readiness fresh BLE config commit");
+    assert!(
+        readiness < deferred_commit,
+        "a fresh desktop BLE interface must not persist before protocol Ready"
+    );
+    let commit_tail = &add_lora[deferred_commit.saturating_sub(1_000)..];
+    assert!(commit_tail.contains("with_rns_config_lock"));
+    assert!(commit_tail.contains("is_current_rnode_lifecycle_operation"));
+    assert!(commit_tail.contains("find_config_interface_with_group"));
+    assert!(commit_tail.contains("teardown_spawned_rnode_exact"));
 
     let update_lora = interfaces
         .split("pub async fn update_lora_interface")
@@ -3537,7 +3741,23 @@ fn frontend_ipc_waits_and_connect_errors_are_visible() {
             "settings interface actions must not swallow IPC/backend failures"
         );
     }
-    assert!(settings_js.contains("Announce queued for transmission"));
+    assert!(settings_js.contains("Announce queued"));
+    assert!(settings_js.contains("var _announcePending = false;"));
+    let pending_guard = settings_js
+        .find("_announcePending = true;")
+        .expect("shared announce guard is set");
+    let announce_ipc = settings_js
+        .find("RS.invoke('trigger_announce')")
+        .expect("manual announce IPC");
+    assert!(
+        pending_guard < announce_ipc,
+        "manual announce ownership must be claimed before IPC"
+    );
+    assert!(settings_js.contains("_announcePending = false;"));
+    assert!(settings_js.contains("Announce already queued"));
+    assert!(settings_js.contains("function handleManualAnnounceResult(data)"));
+    assert!(settings_js.contains("RS.invoke('trigger_announce').then(function(data)"));
+    assert!(!settings_js.contains("RS.listen('announce_triggered'"));
     assert!(!settings_js.contains("data.error === 'not_sent'"));
     assert!(settings_js.contains("delete networkBtn.dataset.announcePending"));
     assert!(
@@ -3547,9 +3767,19 @@ fn frontend_ipc_waits_and_connect_errors_are_visible() {
 
     let health_js = read_source(root.join("dashboard/static/js/health.js")).expect("health js");
     assert!(health_js.contains("networkAnnounceBtn.dataset.announcePending = '1'"));
-    assert!(health_js.contains("networkAnnounceBtn.dataset.announcePending !== '1'"));
+    assert!(!health_js.contains("networkAnnounceBtn.dataset.announcePending !== '1'"));
     assert!(health_js.contains("function interfaceStatsWithoutAutoPeerDoubleCount"));
     assert!(health_js.contains("AutoInterfacePeer["));
+
+    let propagation_js =
+        read_source(root.join("dashboard/static/js/propagation.js")).expect("propagation js");
+    let host_announce = propagation_js
+        .split("var hostAnnounceBtn")
+        .nth(1)
+        .and_then(|tail| tail.split("var stampToggle").next())
+        .expect("propagation announce control");
+    assert!(host_announce.contains("tryTriggerAnnounce()"));
+    assert!(!host_announce.contains("RS.invoke('trigger_announce')"));
 
     let connections_js =
         read_source(root.join("dashboard/static/js/connections.js")).expect("connections js");
@@ -3558,9 +3788,93 @@ fn frontend_ipc_waits_and_connect_errors_are_visible() {
     let network_rs = read_source(root.join("crates/ratspeak-tauri/src/commands/network.rs"))
         .expect("network command source");
     assert!(network_rs.contains("send_manual_announce_from_origin"));
+    let trigger_announce = rust_function_block(&network_rs, "trigger_announce");
+    assert!(!trigger_announce.contains("state.lxmf.try_lock()"));
+    assert!(!trigger_announce.contains("state.lxmf.lock()"));
+    assert!(trigger_announce.contains("any_interface_online_cached"));
+    assert!(!trigger_announce.contains("TransportQuery::GetInterfaceStats"));
+    assert!(!network_rs.contains("\"announce_triggered\""));
     assert!(!network_rs.contains("\"not_sent\""));
     assert!(!network_rs.contains("Duration::from_millis(450)"));
-    assert!(network_rs.contains("\"shared_server\" | \"local_client\""));
+
+    let runtime_rs =
+        read_source(root.join("crates/ratspeak-runtime/src/lib.rs")).expect("runtime source");
+    assert!(runtime_rs.contains("match state.lxmf.try_lock()"));
+    assert!(
+        runtime_rs
+            .contains("const ANNOUNCE_LXMF_BUILD_RETRY_WINDOW: Duration = Duration::from_secs(30)")
+    );
+    assert!(runtime_rs.contains("ANNOUNCE_LXMF_BUILD_RETRY_INTERVAL"));
+    assert!(runtime_rs.contains("leadership.revisions.identity"));
+    assert!(runtime_rs.contains("current_identity_session_generation()"));
+    assert!(runtime_rs.contains("ANNOUNCE_QUEUE_ADMISSION_WAIT"));
+    assert_eq!(
+        runtime_rs
+            .matches("state.interface_stats_payload(&s)")
+            .count(),
+        2,
+        "eager and polling stats must share the canonical row projection"
+    );
+    let submit = rust_function_block(&runtime_rs, "submit_announce_intent");
+    assert!(submit.contains("tokio::spawn(async move"));
+    assert!(submit.contains("run_announce_lifecycle("));
+    let lifecycle = rust_function_block(&runtime_rs, "run_announce_lifecycle");
+    assert!(
+        lifecycle.contains(
+            "let success = matches!(report.disposition, AnnounceSendDisposition::Queued)"
+        )
+    );
+    let burst = rust_function_block(&runtime_rs, "execute_announce_burst");
+    let packet_build = burst
+        .find("try_build_presence_announce_packets")
+        .expect("cooperative LXMF packet build");
+    let transport_capture = burst
+        .find("mgr.handle.transport_tx.clone()")
+        .expect("post-build current transport capture");
+    assert!(packet_build < transport_capture);
+    assert!(burst.contains("state.is_current_activity_origin_fence(activity_origin)"));
+    assert!(burst.contains("state.identity_switch_lock.lock().await"));
+    assert!(
+        burst.contains("is_current_activity_request_fence_after_identity_lock(activity_origin)")
+    );
+    assert!(burst.contains("any_interface_online_cached(state)"));
+    assert!(!burst.contains("report.disposition = AnnounceSendDisposition::AlreadyQueued"));
+    assert!(!runtime_rs.contains("announce waited on lxmf manager lock"));
+}
+
+#[test]
+fn lxmf_persistence_and_announce_dispatch_do_not_conflate_ownership_boundaries() {
+    let root = repo_root();
+    let runtime = read_source(root.join("crates/ratspeak-runtime/src/lib.rs")).unwrap();
+    let prune = read_source(root.join("crates/ratspeak-runtime/src/identity_prune.rs")).unwrap();
+    let persistence =
+        read_source(root.join("crates/ratspeak-runtime/src/lxmf_persistence.rs")).unwrap();
+    let handlers =
+        read_source(root.join("crates/ratspeak-runtime/src/announce_handlers.rs")).unwrap();
+    let lxmf = read_source(root.join("crates/ratspeak-runtime/src/lxmf.rs")).unwrap();
+    let catalog =
+        read_source(root.join("crates/ratspeak-runtime/src/activity/catalog.rs")).unwrap();
+
+    assert!(!runtime.contains("mgr.save_crypto_state()"));
+    assert!(!prune.contains("mgr.save_crypto_state()"));
+    assert!(!handlers.contains("mgr.save_router_state()"));
+    assert!(prune.contains("manager.known_identities_snapshot()"));
+    assert!(prune.contains("delete_prunable_identity_activity_after("));
+    assert!(prune.contains("snapshot.persist()"));
+    assert!(prune.contains("identity_prune_rollback"));
+    assert!(persistence.contains("manager.checkpoint_snapshot()"));
+    assert!(persistence.contains("run_blocking(reason, 2"));
+    assert!(persistence.contains("blocked_checkpoint_io_never_holds_live_lxmf_manager"));
+    assert!(persistence.contains("failed_identity_and_ratchet_delta_remain_dirty_for_retry"));
+    assert!(persistence.contains("delete_expired_received_ratchets"));
+    assert!(lxmf.contains("pending_expired_received_ratchets"));
+    assert!(!lxmf.contains("clean_received_ratchets_dir"));
+    assert!(!lxmf.contains("purge_expired_ratchets_in_memory"));
+    assert!(runtime.contains("TransportMessage::SendPacket"));
+    assert!(runtime.contains("OutboundDispatchResult::Sent"));
+    assert!(runtime.contains("announce accepted by Reticulum interface layer"));
+    assert!(catalog.contains("kinds::RNS_ANNOUNCE_QUEUED"));
+    assert!(catalog.contains("ActivityOutcome::Success"));
 }
 
 #[test]
@@ -3910,9 +4224,12 @@ fn interface_pause_resume_is_config_backed_and_visible() {
     assert!(health_js.contains("resume_interface"));
     assert!(health_js.contains(r#"conn-iface-status-text">Paused"#));
     assert!(!health_js.contains("conn-iface-pill-paused"));
-    assert!(health_js.contains("waitingForAndroidUsb"));
+    assert!(health_js.contains("function _configuredInterfaceFallback"));
+    assert!(health_js.contains("var fallback = _configuredInterfaceFallback"));
     assert!(health_js.contains("Waiting for USB"));
-    assert!(health_js.contains("enabled && !waitingForAndroidUsb"));
+    assert!(health_js.contains("connecting: fallback.connecting"));
+    assert!(health_js.contains("else if (connecting)"));
+    assert!(!health_js.contains("waitingForAndroidUsb"));
     assert!(!health_js.contains("Display Name"));
     assert!(!health_js.contains("dangerDivider"));
 
@@ -4222,6 +4539,9 @@ fn message_composer_send_preserves_preexisting_focus_state() {
     assert!(ui_shared.contains("RS.composer.consumeFocus = function(input)"));
     assert!(ui_shared.contains("RS.composer.focusWithoutScroll = function(input)"));
     assert!(ui_shared.contains("RS.composer.bindTapToSend = function(button, input, onSend)"));
+    assert!(ui_shared.contains("RS.composer.bindTypingPolicy = function(input)"));
+    assert!(lxmf.contains("RS.composer.bindTypingPolicy(textarea);"));
+    assert!(channels.contains("RS.composer.bindTypingPolicy(input);"));
     assert!(channels.contains("RS.composer.bindTapToSend(send, input, channelsSendMessage)"));
     assert!(channels.contains("var shouldRestoreComposerFocus = RS.composer"));
     assert!(channels.contains("RS.composer.consumeFocus(input)"));
@@ -4411,8 +4731,8 @@ fn message_media_viewer_links_and_native_saves_are_wired() {
     assert!(lxmf.contains("lxmfLimits.efficient_resource_bytes || 1048575"));
     assert!(lxmf.contains("if (!_messageShowsTransferPercent(msg)) return null;"));
     assert!(lxmf.contains("if (!_messageCanCancelSend(msg)) return '';"));
-    assert!(lxmf.contains("aria-label=\"Cancel message delivery\">Cancel</button>"));
-    assert!(lxmf.contains("message: 'Cancel this message?'"));
+    assert!(lxmf.contains("aria-label=\"Cancel sending message\">Cancel</button>"));
+    assert!(lxmf.contains("message: 'Cancel preparation and retries for this message?'"));
     assert!(lxmf.contains("canCancelSend ? _messageInlineCancelHtml(msg) : '<span class=\"msg-time\">' + time + '</span>'"));
 
     let state_js = read_source(root.join("dashboard/static/js/state.js")).expect("state js");
@@ -4671,7 +4991,13 @@ fn voice_and_capture_paths_preflight_media_permissions() {
 
     let voice_rs =
         read_source(root.join("crates/ratspeak-runtime/src/voice.rs")).expect("voice rs");
-    assert!(voice_rs.contains("TelephonyService::registered(transport_tx, &identity)"));
+    assert!(voice_rs.contains("TelephonyService::registered_with_config("));
+    assert!(voice_rs.contains("fn coordinated_telephony_service_config()"));
+    assert!(voice_rs.contains("announce_on_start: false"));
+    assert!(voice_rs.contains("announce_interval: None"));
+    assert!(voice_rs.contains("startup_announce_retry_interval: None"));
+    assert!(voice_rs.contains("shutdown_voice_service_for_runtime_teardown"));
+    assert!(voice_rs.contains("if publish_presence_update"));
     assert!(!voice_rs.contains("TelephonyRnsEndpoint"));
     assert!(!voice_rs.contains("TelephonyRuntimeCore"));
     assert!(!voice_rs.contains("TelephonyService::new("));
@@ -4724,8 +5050,31 @@ fn voice_and_capture_paths_preflight_media_permissions() {
 
     let runtime_rs =
         read_source(root.join("crates/ratspeak-runtime/src/lib.rs")).expect("runtime lib");
-    assert!(runtime_rs.contains("voice::announce_if_running(state).await"));
-    assert!(runtime_rs.contains("producer::AnnounceMethod::LxstService"));
+    assert!(runtime_rs.contains("voice::announce_if_running(state),"));
+    assert!(runtime_rs.contains("report.lxst_queued = true"));
+    assert!(runtime_rs.contains("voice::shutdown_voice_service_for_runtime_teardown(state).await"));
+    let presence_burst = rust_function_block(&runtime_rs, "execute_announce_burst");
+    let presence_build = rust_function_block(&runtime_rs, "try_build_presence_announce_packets");
+    let propagation_build = presence_build
+        .find("create_propagation_announce_packet()")
+        .expect("propagation component build");
+    let delivery_build = presence_build
+        .find("create_coordinated_announce_packet()")
+        .expect("delivery component build");
+    assert!(
+        propagation_build < delivery_build,
+        "a failed sibling build must not consume the delivery ratchet"
+    );
+    assert!(presence_burst.contains("if report.lxmf_delivery_queued"));
+    assert_eq!(
+        presence_burst.matches("tokio::time::timeout(").count(),
+        3,
+        "transport admission, interface dispatch and LXST admission must remain bounded"
+    );
+    assert!(
+        presence_burst
+            .contains("LXST telephony announce suppressed because delivery was not admitted")
+    );
 
     let notification_rs =
         read_source(root.join("crates/ratspeak-core/src/notification.rs")).expect("notification");
@@ -5165,11 +5514,14 @@ fn release_workflows_build_once_and_publish_only_after_complete_aggregation() {
         .as_array()
         .expect("component array");
     let release_note_fragments = [
-        "Fixed RNode startup compatibility",
-        "Restored reliable BLE transmission",
-        "Fixed Announce sometimes staying queued",
-        "Fixed Linux AppImage startup crashes",
-        "plain yellow text instead of pill-shaped badges",
+        "Qualified and fixed Bluetooth RNode support",
+        "Made RNode readiness reflect the completed hardware handshake",
+        "Made manual and interface-online announces coalesce",
+        "Moved LXMF identity, ratchet, and router persistence off the protocol lock",
+        "Aligned LXMF first-hop establishment timing with Reticulum",
+        "Clarified pending-message cancellation",
+        "Enabled native selection and copying of sent and received message text",
+        "coordinated annotated sibling tags",
     ];
 
     for workflow_path in [
@@ -5204,6 +5556,7 @@ fn release_workflows_build_once_and_publish_only_after_complete_aggregation() {
         assert!(!workflow.contains("cargo install tauri-cli --version"));
         if workflow_path != ".github/workflows/release-ios.yml" {
             assert!(workflow.contains("workflow_call:"));
+            assert!(workflow.contains("source-integrity.mjs verify-tags"));
             assert!(workflow.contains("source-integrity.mjs verify-release-ref"));
             assert!(workflow.contains("QUALIFY_RELEASE_REF"));
             assert!(
@@ -5271,6 +5624,9 @@ fn release_workflows_build_once_and_publish_only_after_complete_aggregation() {
     assert!(orchestrator.contains(
         "qualification_run_id:\n        description: \"Successful final pre-tag qualification run to promote.\""
     ));
+    assert!(orchestrator.contains(
+        "integration_tag_run_id:\n        description: \"Successful post-qualification sibling-tag verification run.\""
+    ));
     assert_eq!(
         orchestrator
             .matches("uses: softprops/action-gh-release@")
@@ -5281,6 +5637,9 @@ fn release_workflows_build_once_and_publish_only_after_complete_aggregation() {
     assert!(orchestrator.contains("scripts/release/verify-release-artifacts.mjs"));
     assert!(orchestrator.contains("name: Promote, verify, and publish complete release"));
     assert!(orchestrator.contains("name: Require successful final pre-tag qualification"));
+    assert!(orchestrator.contains("name: Require successful pre-product-tag sibling verification"));
+    assert!(orchestrator.contains("actions/workflows/verify-integration-tags.yml"));
+    assert!(orchestrator.contains("test \"$head_sha\" = \"$SOURCE_SHA\""));
     assert!(orchestrator.contains("name: ratspeak-release-qualification"));
     assert!(orchestrator.contains("run-id: ${{ inputs.qualification_run_id }}"));
     assert!(orchestrator.contains(
@@ -5290,6 +5649,9 @@ fn release_workflows_build_once_and_publish_only_after_complete_aggregation() {
     assert!(orchestrator.contains(".product.ref = $release_tag"));
     assert!(orchestrator.contains("name: Require successful ordinary CI on the exact source"));
     assert!(orchestrator.contains("source-integrity.mjs verify-release-source"));
+    assert!(orchestrator.contains("source-integrity.mjs verify-tags"));
+    assert!(orchestrator.contains("WORKFLOW_REF: ${{ github.ref }}"));
+    assert!(orchestrator.contains("refs/tags/$RELEASE_TAG"));
     assert!(orchestrator.contains("actions/workflows/ci.yml/runs"));
     assert!(orchestrator.contains("-f head_sha=\"$SOURCE_SHA\""));
     assert!(orchestrator.contains("-f event=push"));
@@ -5319,6 +5681,11 @@ fn release_workflows_build_once_and_publish_only_after_complete_aggregation() {
     assert!(qualifier.contains("description: \"Exact untagged candidate commit to qualify.\""));
     assert!(qualifier.contains("Pre-tag qualification requires $release_tag to be absent"));
     assert!(qualifier.contains("source-integrity.mjs verify-release-source"));
+    assert!(qualifier.contains("WORKFLOW_SHA: ${{ github.sha }}"));
+    assert!(qualifier.contains("workflow $WORKFLOW_SHA, candidate $source_sha"));
+    assert!(
+        qualifier.contains("git ls-remote --exit-code --tags origin \"refs/tags/$release_tag\"")
+    );
     assert!(qualifier.contains("name: Require successful ordinary CI on the exact source"));
     assert!(qualifier.contains("upload_play: false"));
     assert!(qualifier.contains("notarize: true"));
@@ -5339,12 +5706,45 @@ fn release_workflows_build_once_and_publish_only_after_complete_aggregation() {
         );
     }
 
+    let integration_verifier =
+        read_source(root.join(".github/workflows/verify-integration-tags.yml"))
+            .expect("pre-product-tag integration verifier");
+    assert!(integration_verifier.contains("name: Verify integration tags"));
+    assert!(
+        integration_verifier
+            .contains("description: \"Exact qualified untagged candidate commit.\"")
+    );
+    assert!(integration_verifier.contains(
+        "description: \"Successful final pre-tag qualification run for this candidate.\""
+    ));
+    assert!(integration_verifier.contains("source-integrity.mjs verify-release-source"));
+    assert!(integration_verifier.contains("source-integrity.mjs verify-tags"));
+    assert!(integration_verifier.contains("actions/workflows/qualify-release.yml"));
+    assert!(integration_verifier.contains("WORKFLOW_SHA: ${{ github.sha }}"));
+    assert!(
+        integration_verifier
+            .contains("git ls-remote --exit-code --tags origin \"refs/tags/$release_tag\"")
+    );
+    assert!(integration_verifier.contains("test \"$head_sha\" = \"$source_sha\""));
+    assert!(!integration_verifier.contains("contents: write"));
+
     let ios =
         read_source(root.join(".github/workflows/release-ios.yml")).expect("iOS release workflow");
     assert!(ios.contains(
         "description: \"Exact candidate commit to build; defaults to the selected dispatch ref.\""
     ));
     assert!(ios.contains("ref: ${{ inputs.source_ref || github.sha }}"));
+    assert!(ios.contains(
+        "description: \"Successful final pre-tag qualification run required for TestFlight.\""
+    ));
+    assert!(ios.contains(
+        "description: \"Successful sibling-tag verification run required for TestFlight.\""
+    ));
+    assert!(ios.contains("name: Require exact successful qualification for TestFlight"));
+    assert!(ios.contains("actions/workflows/qualify-release.yml"));
+    assert!(ios.contains("actions/workflows/verify-integration-tags.yml"));
+    assert!(ios.contains("name: Verify coordinated sibling tags for TestFlight"));
+    assert!(ios.contains("test \"$head_sha\" = \"$source_sha\""));
 
     for workflow_path in [
         ".github/workflows/release-android.yml",
@@ -5352,6 +5752,17 @@ fn release_workflows_build_once_and_publish_only_after_complete_aggregation() {
     ] {
         let workflow = read_source(root.join(workflow_path)).expect("release workflow");
         assert!(workflow.contains(r#""$(basename "$artifact")""#));
+    }
+    for workflow_path in [
+        ".github/workflows/release-desktop.yml",
+        ".github/workflows/release-windows.yml",
+        ".github/workflows/release-macos.yml",
+    ] {
+        let workflow = read_source(root.join(workflow_path)).expect("desktop release workflow");
+        assert!(
+            workflow.contains("- name: Run tests\n        timeout-minutes: 20"),
+            "{workflow_path} must fail a hung test step before the platform build budget expires"
+        );
     }
     let windows =
         read_source(root.join(".github/workflows/release-windows.yml")).expect("Windows release");
@@ -5366,6 +5777,7 @@ fn release_workflows_build_once_and_publish_only_after_complete_aggregation() {
     assert!(macos.contains("NOTARY_WAIT_TIMEOUT: 30m"));
     assert!(macos.contains("ratspeak-macos-notarization-recovery"));
     assert!(macos.contains("recovery_run_id"));
+    assert!(macos.contains("name: Reject unsupported post-tag recovery"));
     assert!(macos.contains("unset APPLE_ID"));
     assert!(!macos.contains("--skip-stapling"));
     let notarization_gate = read_source(root.join("scripts/release/notarize-macos-dmgs.sh"))
@@ -6368,7 +6780,8 @@ fn contact_card_qr_flow_exports_public_key_and_imports_known_identity() {
     assert!(
         contact_card_rs.contains("mgr.update_remote_crypto(&dest_hash, &card.public_key, None)")
     );
-    assert!(contact_card_rs.contains("mgr.save_crypto_state()"));
+    assert!(contact_card_rs.contains("lxmf_persistence::persist_current_delta("));
+    assert!(!contact_card_rs.contains("mgr.save_crypto_state()"));
     assert!(contact_card_rs.contains("save_contact_with_identity_pubkey"));
     assert!(db.contains("pub fn save_contact_with_identity_pubkey"));
 
@@ -6500,7 +6913,7 @@ fn mobile_haptics_use_tauri_plugin_commands_and_semantic_feedback() {
 }
 
 #[test]
-fn message_actions_use_mobile_long_press_and_action_state() {
+fn message_actions_stage_touch_selection_and_preserve_accessible_actions() {
     let root = repo_root();
     let lxmf = read_source(root.join("dashboard/static/js/lxmf.js")).expect("lxmf js");
     let messaging_css =
@@ -6517,6 +6930,24 @@ fn message_actions_use_mobile_long_press_and_action_state() {
         .expect("messaging command");
 
     assert!(lxmf.contains("RS.gestures.attachLongPress(bubble"));
+    assert!(lxmf.contains("function _messageSelectionIntersectsBubble(bubble)"));
+    assert!(lxmf.contains("function _messageActionOwnsText(bubble, target)"));
+    assert!(lxmf.contains("function _messageElevatedTextStartsNativeSelection(touch, bubble)"));
+    assert!(lxmf.contains("function _handleNativeMessageCopy()"));
+    assert!(lxmf.contains("document.addEventListener('copy', _handleNativeMessageCopy, true);"));
+    assert!(lxmf.contains("if (_activeContextMenu !== active) return;"));
+    assert!(lxmf.contains("_clearNativeMessageSelection();"));
+    assert!(lxmf.contains("function _messageTouchStartsDirectControl(touch, bubble)"));
+    assert!(lxmf.contains("function _messageLinkUsesNativeContext(target)"));
+    assert!(lxmf.contains("function _rememberMessagePointerContextSelection(event, bubble)"));
+    assert!(lxmf.contains("function _consumeMessagePointerContextSelection(bubble)"));
+    assert!(lxmf.contains(
+        "function _messageContextMenuDisposition(target, bubble, now, selectionExistedBeforePointer)"
+    ));
+    assert!(lxmf.contains("excludeZone: function(touch)"));
+    assert!(lxmf.contains("hapticStages: [{ at: 0.55, level: 'light' }]"));
+    assert!(lxmf.contains("return _messageElevatedTextStartsNativeSelection(touch, bubble) ||"));
+    assert!(lxmf.contains("_messageTouchStartsDirectControl(touch, bubble);"));
     assert!(!lxmf.contains("preventDefaultOnStart: function()"));
     assert!(lxmf.contains("container.addEventListener('touchstart', function()"));
     assert!(lxmf.contains("state.settleToken++;"));
@@ -6526,17 +6957,40 @@ fn message_actions_use_mobile_long_press_and_action_state() {
     assert!(lxmf.contains("(t.closest('.lxmf-msg') && _shouldPreserveLxmfComposerKeyboard())"));
     assert!(lxmf.contains("function _bindMessageFocusPreservingActivation"));
     assert!(lxmf.contains("preserveComposerKeyboard"));
-    assert!(lxmf.contains("var _suppressImageOpenUntil = 0;"));
+    assert!(lxmf.contains("var _pendingMessageHoldActivation = null;"));
+    assert!(lxmf.contains("var _messageHoldActivationSequence = 0;"));
+    assert!(lxmf.contains("function _armPendingMessageHoldActivation(bubble, msgId, touch)"));
+    assert!(lxmf.contains("function _releasePendingMessageHoldActivation(bubble, now)"));
+    assert!(lxmf.contains("function _consumePendingMessageHoldContext(target, bubble, now)"));
+    assert!(lxmf.contains("function _consumePendingMessageHoldActivation(event, surface, now)"));
+    assert!(lxmf.contains("pending.surface !== surface || bubble !== pending.bubble"));
     assert!(lxmf.contains("container.querySelectorAll('.lxmf-send-cancel, .msg-send-cancel-inline').forEach(function(btn)"));
     assert!(lxmf.contains("_bindMessageFocusPreservingActivation(btn, function()"));
     assert!(lxmf.contains("_cancelLxmfSend(btn.getAttribute('data-msg-id'));"));
-    assert!(lxmf.contains("title: 'Cancel delivery?'"));
-    assert!(messaging.contains("\"may_have_left_device\": cancelled"));
+    assert!(lxmf.contains("title: 'Cancel sending?'"));
+    assert!(lxmf.contains(
+        "Cancelled local retries. A copy already handed to the network may still arrive."
+    ));
+    assert!(lxmf.contains(
+        "No live send remained. The local message was cancelled, but a copy may still arrive."
+    ));
+    assert!(messaging.contains("\"stop_scope\": \"preparation\""));
+    assert!(messaging.contains("\"active_and_retries\""));
+    assert!(messaging.contains("\"local_record_only\""));
+    assert!(messaging.contains("\"live_owner_stopped\": stopped.live_owner_stopped"));
+    assert!(messaging.contains("\"row_marked_stopped\": stopped.row_marked_stopped"));
+    assert!(messaging.contains("\"stopped_retrying\": stopped.live_owner_stopped"));
+    assert!(messaging.contains("\"may_have_left_device\": true"));
     assert!(inbound.contains("lxmf_step_starts_delivery_timeout"));
     assert!(inbound.contains("manager.cancel_outbound_message(msg_id)"));
     assert!(inbound.contains("\"step\": \"timeout\""));
-    assert!(lxmf.contains("_suppressImageOpenUntil = Date.now() + 900;"));
-    assert!(lxmf.contains("if (Date.now() < _suppressImageOpenUntil)"));
+    assert!(lxmf.contains("_armPendingMessageHoldActivation(bubble, msgId, touch);"));
+    assert!(lxmf.contains("_releasePendingMessageHoldActivation(this);"));
+    assert!(
+        lxmf.matches("if (_consumePendingMessageHoldActivation(e, this)) return;")
+            .count()
+            >= 4
+    );
     assert!(lxmf.contains("function _restoreLxmfComposerKeyboard"));
     assert!(lxmf.contains("window.RS.closeMessageActionMenu"));
     assert!(lxmf.contains("var ICON_SEND_OPPORTUNISTIC"));
@@ -6549,8 +7003,51 @@ fn message_actions_use_mobile_long_press_and_action_state() {
     assert!(lxmf.contains("function _resolveMessageImageFile(msgData)"));
     assert!(lxmf.contains("function _resolveMessageAttachmentFile(att)"));
     assert!(lxmf.contains("var mediaAction = _messageMediaContextAction(msgData);"));
-    assert!(lxmf.contains("_messageActionIcon(mediaAction ? mediaAction.icon : 'copy')"));
-    assert!(lxmf.contains("mediaAction ? mediaAction.label : 'Copy'"));
+    assert!(!lxmf.contains("<span>Select Text</span>"));
+    assert!(!lxmf.contains("data-message-action', 'select-text"));
+    assert!(lxmf.contains("<span>Copy Message</span>"));
+    assert!(lxmf.contains("label: canCopyImage ? 'Copy Image' : 'Save Image'"));
+    assert!(lxmf.contains("label: 'Save File'"));
+    assert!(lxmf.contains("menu.setAttribute('role', 'dialog')"));
+    assert!(lxmf.contains("menu.setAttribute('aria-modal', 'false')"));
+    assert!(lxmf.contains("menu.setAttribute('aria-label', 'Message actions')"));
+    assert!(!lxmf.contains("menu.setAttribute('role', 'menu')"));
+    assert!(lxmf.contains("var messageActionsClass = 'msg-actions-trigger' +"));
+    assert!(lxmf.contains("mobileMessageActions ? ' msg-actions-trigger-mobile-hidden' : ''"));
+    assert!(lxmf.contains("<path d=\"M12 5v14M5 12h14\"/>"));
+    assert!(
+        lxmf.contains(
+            "if (selectionExistedBeforePointer === false) _clearNativeMessageSelection();"
+        )
+    );
+    assert!(!lxmf.contains("function _enterMessageTextSelectionMode("));
+    assert!(!lxmf.contains("function _exitMessageTextSelectionMode("));
+    assert!(
+        lxmf.contains("if (_messageActionOwnsText(_activeContextMenu.bubble, e.target)) return;")
+    );
+    assert!(!lxmf.contains("msg-text-selection-guide"));
+    assert!(!lxmf.contains("Text selected. Adjust the selection or choose Done."));
+    assert!(lxmf.contains("function _messageActivationExpectsFocus(event)"));
+    assert!(lxmf.contains("var _deferredConversationRenderOwnerHash = null;"));
+    assert!(lxmf.contains("var _deferredConversationRenderGeneration = 0;"));
+    assert!(lxmf.contains("function _deferActiveMessageInteractionRender(options)"));
+    assert!(lxmf.contains("function _pendingRenderReleaseOwnsCurrentConversation()"));
+    assert!(lxmf.contains("function _scheduleDeferredConversationRenderAfterPointer()"));
+    assert!(
+        lxmf.contains("if (!_deferredConversationRenderOptions) _deferConversationRender({});")
+    );
+    assert!(lxmf.contains("function _flushDeferredConversationRender(expectedGeneration)"));
+    assert!(lxmf.contains("if (_deferActiveMessageInteractionRender(options)) return;"));
+    assert!(lxmf.contains("document.addEventListener('click', clickAfterRelease, true);"));
+    assert!(lxmf.contains("record.fallbackTimer = setTimeout(runFlush, 450);"));
+    assert!(lxmf.contains("document.addEventListener('touchcancel', cancelRelease, true);"));
+    assert!(lxmf.contains("flushDeferredRender: false"));
+    assert!(lxmf.contains("function _prepareMessageActionTarget(msgData, bubble, trigger, x, y)"));
+    assert!(!lxmf.contains("function _captureMessageInteractionForRender()"));
+    assert!(!lxmf.contains("function _restoreMessageInteractionAfterRender(state, container)"));
+    assert!(
+        lxmf.contains("function _restoreRenderedMessageActionFocus(msgId, emoji, focusExpected)")
+    );
     assert!(lxmf.contains("function _optimisticApplyReaction"));
     assert!(lxmf.contains("showToast(ok ? 'Message copied'"));
     assert!(gestures.contains("var preventDefaultOnStart = opts.preventDefaultOnStart || null;"));
@@ -6560,6 +7057,24 @@ fn message_actions_use_mobile_long_press_and_action_state() {
     assert!(emoji_picker.contains("btn.addEventListener('touchstart', function(e) { e.preventDefault(); }, { passive: false });"));
     assert!(messaging_css.contains(".lxmf-messages.msg-action-mode .msg-row"));
     assert!(messaging_css.contains(".msg-row.msg-action-selected .lxmf-msg"));
+    assert!(messaging_css.contains(".lxmf-msg-content {"));
+    assert!(messaging_css.contains("-webkit-touch-callout: default;"));
+    assert!(messaging_css.contains("html[data-input-modality=\"touch\"] .lxmf-msg-content"));
+    assert!(
+        messaging_css.contains(
+            ".lxmf-messages.msg-action-mode .msg-row.msg-action-selected .lxmf-msg-content"
+        )
+    );
+    assert!(messaging_css.contains("touch-action: auto;"));
+    assert!(messaging_css.contains(".msg-actions-trigger::before"));
+    assert!(messaging_css.contains("pointer-events: none;"));
+    assert!(messaging_css.contains(".lxmf-msg:hover .msg-actions-trigger"));
+    assert!(messaging_css.contains("html[data-input-modality=\"touch\"] .msg-actions-trigger"));
+    assert!(messaging_css.contains(".msg-actions-trigger.msg-actions-trigger-mobile-hidden"));
+    assert!(messaging_css.contains("clip-path: inset(50%);"));
+    assert!(!messaging_css.contains(".msg-text-selection-guide"));
+    assert!(messaging_css.contains(".msg-context-actions > :last-child:nth-child(odd)"));
+    assert!(messaging_css.contains("grid-column: 1 / -1;"));
     assert!(messaging_css.contains("position: fixed; z-index: calc(var(--z-modal) + 3);"));
     assert!(nav.contains("RS.closeMessageActionMenu()"));
 
@@ -6590,7 +7105,7 @@ fn optimistic_lxmf_cancel_is_native_before_canonical_reconciliation() {
     assert!(messaging.contains("LxmfClientSendCancellation::Queued"));
     assert!(lxmf.contains("_pendingLxmfCancelByClientId[msgId] = true;"));
     assert!(lxmf.contains("return _invokeLxmfCancel(msgId).then(function(resp)"));
-    assert!(lxmf.contains("title: 'Cancel delivery?'"));
+    assert!(lxmf.contains("title: 'Cancel sending?'"));
     assert!(lxmf.contains("var eventMsgId = data.msg_id || data.client_msg_id;"));
 }
 
@@ -7079,7 +7594,8 @@ fn activity_producers_are_sealed_and_legacy_rows_have_one_masked_source() {
     let runtime =
         read_source(root.join("crates/ratspeak-runtime/src/lib.rs")).expect("runtime lib");
     assert!(runtime.contains("pub async fn send_announce_from_origin("));
-    assert!(runtime.contains("send_announce_from_origin(&state, activity_origin).await"));
+    assert!(runtime.contains("pub async fn send_typed_announce_from_origin("));
+    assert!(runtime.contains("submit_announce_intent("));
     assert!(runtime.contains("biased;\n                        _ = tick_shutdown.wait()"));
     assert!(runtime.contains("biased;\n            _ = shutdown.wait() => break"));
     assert!(runtime.contains("let poll_activity_origin = state.activity_request_fence();"));
@@ -7145,10 +7661,7 @@ fn activity_producers_are_sealed_and_legacy_rows_have_one_masked_source() {
     let startup_announce = runtime
         .split("fn schedule_startup_auto_announce(")
         .nth(1)
-        .and_then(|tail| {
-            tail.split("async fn send_announce_from_state_inner(")
-                .next()
-        })
+        .and_then(|tail| tail.split("async fn submit_announce_intent(").next())
         .expect("startup auto-announce task");
     let startup_wait = startup_announce
         .find("_ = tokio::time::sleep(Duration::from_secs(2))")
@@ -7158,23 +7671,20 @@ fn activity_producers_are_sealed_and_legacy_rows_have_one_masked_source() {
         .unwrap();
     let startup_shutdown = startup_announce.find("if shutdown.is_triggered()").unwrap();
     let startup_send = startup_announce
-        .find("send_announce_from_origin(&state, activity_origin).await")
+        .find("send_typed_announce_from_origin(")
         .unwrap();
-    let startup_success = startup_announce.find("if report.queued > 0").unwrap();
-    let startup_fenced = startup_announce
-        .find("record_activity_if_current(&state, activity_origin, ||")
-        .unwrap();
-    let startup_aggregate = startup_announce
-        .find("method: producer::AnnounceMethod::Startup")
+    let startup_admitted = startup_announce
+        .find("if !matches!(report.disposition, AnnounceSendDisposition::Failed)")
         .unwrap();
     assert!(
         startup_wait < startup_origin
             && startup_origin < startup_shutdown
             && startup_shutdown < startup_send
-            && startup_send < startup_success
-            && startup_success < startup_fenced
-            && startup_fenced < startup_aggregate
+            && startup_send < startup_admitted
     );
+    assert!(!startup_announce.contains("record_activity_if_current"));
+    let lifecycle = rust_function_block(&runtime, "run_announce_lifecycle");
+    assert!(lifecycle.contains("record_presence_lifecycle_activity("));
 
     let periodic_announce = runtime
         .split("// Auto-announce loop; wakes on timer or interval change.")
@@ -7191,7 +7701,7 @@ fn activity_producers_are_sealed_and_legacy_rows_have_one_masked_source() {
         .find("if periodic_shutdown.is_triggered()")
         .unwrap();
     let periodic_send = periodic_announce
-        .find("send_announce_from_origin(")
+        .find("send_typed_announce_from_origin(")
         .unwrap();
     assert!(
         periodic_wait < periodic_origin
@@ -7705,8 +8215,10 @@ fn path_resolution_diagnostics_are_not_duplicate_or_stale() {
     );
 
     let runtime = read_source(root.join("crates/ratspeak-runtime/src/lib.rs")).expect("runtime");
-    assert!(runtime.contains("\"held_announces\": e.held_announces"));
-    assert!(runtime.contains("\"burst_active\": e.burst_active"));
+    let runtime_state =
+        read_source(root.join("crates/ratspeak-runtime/src/state.rs")).expect("runtime state");
+    assert!(runtime_state.contains("\"held_announces\": entry.held_announces"));
+    assert!(runtime_state.contains("\"burst_active\": entry.burst_active"));
     assert!(runtime.contains("PollActivityObservation::AnnounceIngressBurst"));
     assert!(runtime.contains("PollActivityObservation::AnnouncesHeld"));
     assert!(runtime.contains("for observation in activity_observations"));
