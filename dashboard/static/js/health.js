@@ -288,12 +288,52 @@ function buildIfaceActionItems(ifaceType, ifaceName) {
     var live = supportsPause ? getInterfaceLiveStatus(ifaceName) : null;
     var statusKnown = !!(lastStats && lastStats.interface_stats);
     var unavailable = supportsPause && statusKnown && !paused && (!live || live.online === false);
+    var port = supportsPause ? String(record.iface.port || '') : '';
+    var isBleRnode = ifaceType === 'rnode' && port.indexOf('ble://') === 0;
+    var bleState = isBleRnode && _cachedConfigIfaces && _cachedConfigIfaces.mobile_hardware
+        ? _cachedConfigIfaces.mobile_hardware.ble_rnode
+        : null;
+    var bleStateName = bleState && typeof bleState.state === 'string' ? bleState.state : '';
+    var bleInFlight = bleStateName === 'waiting_for_radio' ||
+        bleStateName === 'reconnecting' ||
+        bleStateName === 'connecting' ||
+        bleStateName === 'initializing';
     if (supportsPause) {
-        items.push({
-            label: (paused || unavailable) ? 'Resume Interface' : 'Pause Interface',
-            icon: (paused || unavailable) ? ICON_PLAY : ICON_PAUSE,
-            onSelect: function() { setInterfacePaused(ifaceType, ifaceName, !(paused || unavailable)); }
-        });
+        if (paused) {
+            items.push({
+                label: 'Resume Interface',
+                icon: ICON_PLAY,
+                onSelect: function() { setInterfacePaused(ifaceType, ifaceName, false); }
+            });
+        } else if (isBleRnode && bleInFlight) {
+            // The native supervisor already owns the durable retry. Re-running
+            // Resume here would replace that valid owner and reset its retry
+            // generation, so expose progress without a destructive action.
+            items.push({ label: 'Connecting…', icon: ICON_RADIO, disabled: true });
+        } else if (isBleRnode && bleStateName === 'conflict') {
+            items.push({ label: 'Radio conflict', icon: ICON_RADIO, disabled: true });
+        } else if (isBleRnode && (bleStateName === 'failed' || bleStateName === 'disabled')) {
+            items.push({
+                label: 'Retry Connection',
+                icon: ICON_PLAY,
+                onSelect: function() { setInterfacePaused(ifaceType, ifaceName, false); }
+            });
+        } else if (isBleRnode) {
+            // Enabled configuration remains owned by its runtime even while
+            // live stats are absent or offline. Missing stats alone must never
+            // turn Pause into the destructive Resume/replacement path.
+            items.push({
+                label: 'Pause Interface',
+                icon: ICON_PAUSE,
+                onSelect: function() { setInterfacePaused(ifaceType, ifaceName, true); }
+            });
+        } else {
+            items.push({
+                label: unavailable ? 'Resume Interface' : 'Pause Interface',
+                icon: unavailable ? ICON_PLAY : ICON_PAUSE,
+                onSelect: function() { setInterfacePaused(ifaceType, ifaceName, !unavailable); }
+            });
+        }
         items.push({ separator: true });
     }
     if (isLoraInterfaceType(ifaceType)) {
@@ -919,7 +959,9 @@ function _mobileRnodeHealth(port, mobileHardware) {
         if (!state || state.state === 'connected') return null;
         var bleLabels = {
             connecting: 'Connecting',
-            reconnecting: 'Reconnecting',
+            waiting_for_radio: 'Waiting for radio',
+            reconnecting: 'Waiting for radio',
+            initializing: 'Initializing',
             disabled: 'Disconnected',
             conflict: 'Radio conflict',
         };
@@ -930,7 +972,8 @@ function _mobileRnodeHealth(port, mobileHardware) {
             bond_timeout: 'Pairing timed out',
             stale_bond: 'Pair again',
             bridge_unavailable: 'Radio service unavailable',
-            radio_disconnected: 'Reconnecting',
+            radio_disconnected: 'Waiting for radio',
+            auto_resume_disabled: 'Reconnect paused',
             connect_failed: 'Connection failed',
             multiple_configured_radios: 'Radio conflict',
         };
@@ -941,10 +984,26 @@ function _mobileRnodeHealth(port, mobileHardware) {
             label: state.state === 'failed'
                 ? (failedLabels[state.reason] || 'Connection failed')
                 : (bleLabels[state.state] || 'Waiting for radio'),
-            actionable: state.state === 'failed' || state.state === 'conflict' || state.state === 'disabled',
+            actionable: state.state === 'failed' || state.state === 'disabled',
         };
     }
     return null;
+}
+
+function _configuredInterfaceFallback(record, mobileHardware) {
+    var iface = record && record.iface ? record.iface : {};
+    var enabled = isInterfaceConfigEnabled(iface);
+    var port = String(iface.port || '');
+    var waitingForDevice = enabled && port.indexOf('androidusb://') === 0;
+    var mobileHealth = enabled
+        ? _mobileRnodeHealth(port, mobileHardware)
+        : null;
+    return {
+        paused: !enabled,
+        waitingForDevice: waitingForDevice,
+        mobileHealth: mobileHealth,
+        connecting: enabled && record.ifaceType === 'rnode' && !waitingForDevice && !mobileHealth,
+    };
 }
 
 function _interfaceConfigByName(ifaces) {
@@ -1060,22 +1119,21 @@ function _renderConnectionsFromCache() {
             if (matchedConfigNames[cn]) return;
             var record = configByName[cn];
             if (!record || !record.iface) return;
-            var enabled = isInterfaceConfigEnabled(record.iface);
-            var port = String(record.iface.port || '');
-            var waitingForAndroidUsb = enabled && port.indexOf('androidusb://') === 0;
-            var mobileHealth = enabled
-                ? _mobileRnodeHealth(port, ifaces.mobile_hardware)
-                : null;
-            if (enabled && !waitingForAndroidUsb && !mobileHealth) return;
             var section = interfaceSectionForConfigType(record.ifaceType);
             if (!section) return;
+            // Configuration is authoritative for row existence. A newly added
+            // interface can precede its first live-statistics snapshot; hiding
+            // it until traffic (for example, the first announce) makes a
+            // successful add look as if it was discarded.
+            var fallback = _configuredInterfaceFallback(record, ifaces.mobile_hardware);
             allIfaces.push({
                 iface: record.iface,
                 section: section,
                 ifaceType: record.ifaceType,
-                paused: !enabled,
-                waitingForDevice: waitingForAndroidUsb,
-                mobileHealth: mobileHealth,
+                paused: fallback.paused,
+                waitingForDevice: fallback.waitingForDevice,
+                mobileHealth: fallback.mobileHealth,
+                connecting: fallback.connecting,
             });
         });
 
@@ -1128,6 +1186,7 @@ function _renderConnectionsFromCache() {
                 var ifaceType = item.ifaceType;
                 var paused = !!item.paused;
                 var waitingForDevice = !!item.waitingForDevice;
+                var connecting = !!item.connecting;
                 var name = iface.name || 'unknown';
                 var typeName = iface.type || '';
                 var mobileHealth = item.mobileHealth || _mobileRnodeHealth(
@@ -1188,6 +1247,8 @@ function _renderConnectionsFromCache() {
                         escapeHtml(mobileHealth.label) + '</span>';
                 } else if (waitingForDevice) {
                     statusHtml += '<span class="conn-iface-status-text is-warning" role="status">Waiting for USB</span>';
+                } else if (connecting) {
+                    statusHtml += '<span class="conn-iface-status-text is-warning" role="status">Connecting</span>';
                 }
 
                 // Augment label with non-default group ID (matches Python rnsd).
@@ -1456,12 +1517,6 @@ if (networkAnnounceBtn) {
         networkAnnounceBtn.disabled = true;
         if (networkAnnounceBtn.dataset) networkAnnounceBtn.dataset.announcePending = '1';
         networkAnnounceLabel.textContent = 'Announcing...';
-        setTimeout(function() {
-            if (networkAnnounceBtn.dataset && networkAnnounceBtn.dataset.announcePending !== '1') return;
-            if (networkAnnounceBtn.dataset) delete networkAnnounceBtn.dataset.announcePending;
-            networkAnnounceBtn.disabled = false;
-            networkAnnounceLabel.textContent = 'Announce';
-        }, 10000);
     });
 }
 
